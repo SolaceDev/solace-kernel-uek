@@ -36,7 +36,6 @@
 #include <net/addrconf.h>
 #include <net/inet_common.h>
 #include <linux/debugfs.h>
-#include <linux/uek.h>
 #include <linux/kernel.h>
 
 #include "trace.h"
@@ -146,6 +145,8 @@ static int ib_rds_cache_hit_show(struct seq_file *m, void *v)
 				cache = &rds_ibdev->i_cache_incs;
 			else
 				cache = rds_ibdev->i_cache_frags + i - 1;
+			if (!cache->percpu)
+				continue;
 			head = per_cpu_ptr(cache->percpu, cpu);
 			s += atomic64_read(&head->miss_count);
 			s += atomic64_read(&head->hit_count);
@@ -160,6 +161,8 @@ static int ib_rds_cache_hit_show(struct seq_file *m, void *v)
 				cache = &rds_ibdev->i_cache_incs;
 			else
 				cache = rds_ibdev->i_cache_frags + i - 1;
+			if (!cache->percpu)
+				continue;
 			head = per_cpu_ptr(cache->percpu, cpu);
 			miss = atomic64_read(&head->miss_count);
 			hit = atomic64_read(&head->hit_count);
@@ -255,63 +258,74 @@ static void ib_rds_remove_debugfs_cache_hit(struct rds_ib_device *rds_ibdev)
 	debugfs_remove_recursive(rds_ibdev->debugfs_dir);
 }
 
-static int rds_ib_alloc_cache(struct rds_ib_refill_cache *cache)
+int rds_ib_alloc_cache(struct rds_ib_refill_cache *cache,
+		       bool use_percpu)
 {
 	struct rds_ib_cache_head *head;
 	int cpu;
 
-	cache->percpu = alloc_percpu_gfp(struct rds_ib_cache_head, GFP_KERNEL);
-	if (!cache->percpu)
-		return -ENOMEM;
+	if (use_percpu) {
+		cache->percpu = alloc_percpu_gfp(struct rds_ib_cache_head, GFP_KERNEL);
+		if (!cache->percpu)
+			return -ENOMEM;
 
-	for_each_possible_cpu(cpu) {
-		head = per_cpu_ptr(cache->percpu, cpu);
-		lfstack_init(&head->stack);
-		atomic_set(&head->count, 0);
-		atomic64_set(&head->hit_count, 0);
-		atomic64_set(&head->miss_count, 0);
-		atomic64_set(&head->gc_count, 0);
+		for_each_possible_cpu(cpu) {
+			head = per_cpu_ptr(cache->percpu, cpu);
+			lfstack_init(&head->stack);
+			atomic_set(&head->count, 0);
+			atomic64_set(&head->hit_count, 0);
+			atomic64_set(&head->miss_count, 0);
+			atomic64_set(&head->gc_count, 0);
+		}
 	}
+
 	lfstack_init(&cache->ready);
 	atomic_set(&cache->count, 0);
 	atomic64_set(&cache->hit_count, 0);
 	atomic64_set(&cache->miss_count, 0);
 	set_bit_mb(RDS_IB_CACHE_INITIALIZED, &cache->initialized);
+
 	return 0;
 }
 
-static void rds_ib_free_cache(struct rds_ib_refill_cache *cache)
+void rds_ib_free_cache(struct rds_ib_refill_cache *cache)
 {
 	struct rds_ib_cache_head *head;
 	int cpu;
+
 	clear_bit_mb(RDS_IB_CACHE_INITIALIZED, &cache->initialized);
-	for_each_possible_cpu(cpu) {
-		head = per_cpu_ptr(cache->percpu, cpu);
-		lfstack_free(&head->stack);
-		atomic_set(&head->count, 0);
-		atomic64_set(&head->hit_count, 0);
-		atomic64_set(&head->miss_count, 0);
-		atomic64_set(&head->gc_count, 0);
+
+	if (cache->percpu) {
+		for_each_possible_cpu(cpu) {
+			head = per_cpu_ptr(cache->percpu, cpu);
+			lfstack_free(&head->stack);
+			atomic_set(&head->count, 0);
+			atomic64_set(&head->hit_count, 0);
+			atomic64_set(&head->miss_count, 0);
+			atomic64_set(&head->gc_count, 0);
+		}
+		free_percpu(cache->percpu);
+		cache->percpu = NULL;
 	}
+
 	lfstack_free(&cache->ready);
-	free_percpu(cache->percpu);
-	cache->percpu = NULL;
 	atomic_set(&cache->count, 0);
 	atomic64_set(&cache->hit_count, 0);
 	atomic64_set(&cache->miss_count, 0);
 }
 
-static int rds_ib_alloc_caches(struct rds_ib_device *rds_ibdev)
+static int rds_ib_alloc_caches(struct rds_ib_device *rds_ibdev,
+			       bool use_percpu)
 {
 	int i, j;
 	int ret;
 
-	ret = rds_ib_alloc_cache(&rds_ibdev->i_cache_incs);
+	ret = rds_ib_alloc_cache(&rds_ibdev->i_cache_incs, use_percpu);
 	if (ret)
 		goto out;
 
 	for (i = 0; i < RDS_FRAG_CACHE_ENTRIES; i++) {
-		ret = rds_ib_alloc_cache(rds_ibdev->i_cache_frags + i);
+		ret = rds_ib_alloc_cache(rds_ibdev->i_cache_frags + i, use_percpu);
 		if (ret) {
 			rds_ib_free_cache(&rds_ibdev->i_cache_incs);
 			for (j = 0; j < i; j++)
@@ -347,12 +361,17 @@ static void rds_ib_free_frag_cache_one(struct rds_ib_refill_cache *cache, size_t
 	int cache_frag_pages = ceil(cache_sz, PAGE_SIZE);
 	struct lfstack_el *cache_item;
 	struct rds_page_frag *frag;
-	struct rds_ib_cache_head *head = per_cpu_ptr(cache->percpu, cpu);
-	int cnt = 0;
-	int frag_pages = 0;
+	struct rds_ib_cache_head *head;
+	int cnt, frag_pages;
 
+	if (!cache->percpu)
+		return;
+
+	head = per_cpu_ptr(cache->percpu, cpu);
 	trace_rds_ib_free_cache_one(head, cpu, "frag(s)");
+
 	cache_item = lfstack_pop_all(&head->stack);
+	cnt = frag_pages = 0;
 	while (cache_item) {
 		frag = container_of(cache_item, struct rds_page_frag, f_cache_entry);
 		cache_item = lfstack_next(cache_item);
@@ -364,7 +383,7 @@ static void rds_ib_free_frag_cache_one(struct rds_ib_refill_cache *cache, size_t
 	rds_ib_stats_sub(s_ib_frag_pages_in_caches, frag_pages);
 }
 
-static void rds_ib_free_frag_cache(struct rds_ib_refill_cache *cache, size_t cache_sz)
+void rds_ib_free_frag_cache(struct rds_ib_refill_cache *cache, size_t cache_sz)
 {
 	int cache_frag_pages = ceil(cache_sz, PAGE_SIZE);
 	int cpu;
@@ -373,19 +392,24 @@ static void rds_ib_free_frag_cache(struct rds_ib_refill_cache *cache, size_t cac
 	struct rds_page_frag *frag;
 
 	clear_bit_mb(RDS_IB_CACHE_INITIALIZED, &cache->initialized);
-	for_each_possible_cpu(cpu) {
-		rds_ib_free_frag_cache_one(cache, cache_sz, cpu);
-		head = per_cpu_ptr(cache->percpu, cpu);
-		lfstack_free(&head->stack);
-		atomic_set(&head->count, 0);
+
+	if (cache->percpu) {
+		for_each_possible_cpu(cpu) {
+			rds_ib_free_frag_cache_one(cache, cache_sz, cpu);
+			head = per_cpu_ptr(cache->percpu, cpu);
+			lfstack_free(&head->stack);
+			atomic_set(&head->count, 0);
+		}
+		free_percpu(cache->percpu);
+		cache->percpu = NULL;
 	}
+
 	while ((cache_item = lfstack_pop(&cache->ready))) {
 		frag = container_of(cache_item, struct rds_page_frag, f_cache_entry);
 		rds_ib_free_one_frag(frag, cache_sz);
 		rds_ib_stats_sub(s_ib_frag_pages_in_caches, cache_frag_pages);
 	}
 	lfstack_free(&cache->ready);
-	free_percpu(cache->percpu);
 }
 
 void rds_ib_free_one_inc(struct rds_ib_incoming *inc)
@@ -400,12 +424,18 @@ static void rds_ib_free_inc_cache_one(struct rds_ib_refill_cache *cache, int cpu
 {
 	struct lfstack_el *cache_item;
 	struct rds_ib_incoming *inc;
-	struct rds_ib_cache_head *head = per_cpu_ptr(cache->percpu, cpu);
-	int cnt = 0;
+	struct rds_ib_cache_head *head;
+	int cnt;
 
+	if (!cache->percpu)
+		return;
+
+	head = per_cpu_ptr(cache->percpu, cpu);
 	trace_rds_ib_free_cache_one(head, cpu, "inc(s)");
+
 	cache_item = lfstack_pop_all(&head->stack);
 
+	cnt = 0;
 	while (cache_item) {
 		inc = container_of(cache_item, struct rds_ib_incoming, ii_cache_entry);
 		cache_item = lfstack_next(cache_item);
@@ -415,7 +445,7 @@ static void rds_ib_free_inc_cache_one(struct rds_ib_refill_cache *cache, int cpu
 	atomic_sub(cnt, &head->count);
 }
 
-static void rds_ib_free_inc_cache(struct rds_ib_refill_cache *cache)
+void rds_ib_free_inc_cache(struct rds_ib_refill_cache *cache)
 {
 	struct rds_ib_cache_head *head;
 	int cpu;
@@ -423,18 +453,23 @@ static void rds_ib_free_inc_cache(struct rds_ib_refill_cache *cache)
 	struct rds_ib_incoming *inc;
 
 	clear_bit_mb(RDS_IB_CACHE_INITIALIZED, &cache->initialized);
-	for_each_possible_cpu(cpu) {
-		rds_ib_free_inc_cache_one(cache, cpu);
-		head = per_cpu_ptr(cache->percpu, cpu);
-		lfstack_free(&head->stack);
-		atomic_set(&head->count, 0);
+
+	if (cache->percpu) {
+		for_each_possible_cpu(cpu) {
+			rds_ib_free_inc_cache_one(cache, cpu);
+			head = per_cpu_ptr(cache->percpu, cpu);
+			lfstack_free(&head->stack);
+			atomic_set(&head->count, 0);
+		}
+		free_percpu(cache->percpu);
+		cache->percpu = NULL;
 	}
+
 	while ((cache_item = lfstack_pop(&cache->ready))) {
 		inc = container_of(cache_item, struct rds_ib_incoming, ii_cache_entry);
 		rds_ib_free_one_inc(inc);
 	}
 	lfstack_free(&cache->ready);
-	free_percpu(cache->percpu);
 }
 
 static void rds_ib_free_caches(struct rds_ib_device *rds_ibdev)
@@ -456,11 +491,15 @@ static bool rds_ib_cache_need_gc(struct rds_ib_refill_cache *cache, int cpu)
 	u64 nmbr;
 	bool ret;
 
+	if (!cache->percpu)
+		return false;
+
 	head = per_cpu_ptr(cache->percpu, cpu);
 	nmbr = atomic64_read(&head->miss_count) + atomic64_read(&head->hit_count);
 
 	ret = (atomic64_read(&head->gc_count) == nmbr && atomic_read(&head->count) > 0);
 	atomic64_set(&head->gc_count, nmbr);
+
 	return ret;
 }
 
@@ -666,13 +705,10 @@ static void rds_ib_dev_free(struct work_struct *work)
 	struct rds_ib_ipaddr *i_ipaddr, *i_next;
 	struct rds_ib_device *rds_ibdev = container_of(work,
 					struct rds_ib_device, rid_free_work);
+	struct rds_ib_srq *rds_srq, *tmp_rds_srq;
 	bool last_to_free;
 	int allocated;
 
-	if (rds_ibdev->srq) {
-		rds_ib_srq_exit(rds_ibdev);
-		kfree(rds_ibdev->srq);
-	}
 	rds_ib_free_caches(rds_ibdev);
 
 	if (rds_ibdev->mr_8k_pool)
@@ -688,8 +724,18 @@ static void rds_ib_dev_free(struct work_struct *work)
 		rds_ib_destroy_fastreg(rds_ibdev);
 		up_write(&rds_ibdev->fastreg_lock);
 	}
+
+	list_for_each_entry_safe(rds_srq, tmp_rds_srq,
+				 &rds_ibdev->srqs, list) {
+		list_del(&rds_srq->list);
+		rds_ib_stats_dec(s_ib_srq_count);
+		cancel_delayed_work_sync(&rds_srq->refill_work);
+		rds_ib_free_srq(rds_srq);
+	}
+
 	if (rds_ibdev->mr)
 		ib_dereg_mr(rds_ibdev->mr);
+
 	if (rds_ibdev->rid_dev_wq)
 		destroy_workqueue(rds_ibdev->rid_dev_wq);
 	if (rds_ibdev->pd)
@@ -1374,6 +1420,9 @@ int rds_ib_add_one(struct ib_device *device)
 		goto put_dev;
 	}
 
+	INIT_LIST_HEAD(&rds_ibdev->srqs);
+	mutex_init(&rds_ibdev->srqs_lock);
+
 	INIT_WORK(&rds_ibdev->fastreg_reset_w, rds_ib_reset_fastreg);
 	init_rwsem(&rds_ibdev->fastreg_lock);
 	atomic_set(&rds_ibdev->fastreg_wrs, RDS_IB_DEFAULT_FREG_WR);
@@ -1404,13 +1453,7 @@ int rds_ib_add_one(struct ib_device *device)
 		goto put_dev;
 	}
 
-	if (rds_ib_srq_init(rds_ibdev)) {
-		error = -EIO;
-		reason = "rds_ib_srq_init failed";
-		goto put_dev;
-	}
-
-	error = rds_ib_alloc_caches(rds_ibdev);
+	error = rds_ib_alloc_caches(rds_ibdev, true);
 	if (error) {
 		reason = "rds_ib_alloc_caches failed";
 		goto put_dev;
@@ -1431,11 +1474,6 @@ int rds_ib_add_one(struct ib_device *device)
 	rds_ib_nodev_connect();
 
 	ib_rds_create_debugfs_cache_hit(rds_ibdev);
-
-	/* Tuning for BM machines */
-	if (!uek_runs_in_kvm())
-		rds_ib_sysctl_ring_mid_permille = 750;
-
 	goto free_attr;
 
 put_dev:
@@ -1594,7 +1632,6 @@ struct rds_transport rds_ib_transport = {
 	.xmit			= rds_ib_xmit,
 	.xmit_rdma		= rds_ib_xmit_rdma,
 	.recv_path		= rds_ib_recv_path,
-	.recv_need_bufs         = rds_ib_recv_need_bufs,
 	.conn_alloc		= rds_ib_conn_alloc,
 	.conn_free		= rds_ib_conn_free,
 	.conn_preferred_cpu	= rds_ib_conn_preferred_cpu,

@@ -23,12 +23,10 @@
 #define RDS_IB_MAX_SGE			8
 #define RDS_IB_RECV_SGE			2
 
+#define RDS_IB_DEFAULT_SRQ_RECV_WR	1024
 #define RDS_IB_DEFAULT_RECV_WR		1024
 #define RDS_IB_DEFAULT_SEND_WR		256
 #define RDS_IB_DEFAULT_FREG_WR		256
-#define RDS_IB_DEFAULT_SRQ_MAX_WR       4096
-#define RDS_IB_DEFAULT_SRQ_HWM_REFILL	(RDS_IB_DEFAULT_SRQ_MAX_WR/2)
-#define RDS_IB_DEFAULT_SRQ_LWM_REFILL	(RDS_IB_DEFAULT_SRQ_MAX_WR/10)
 
 #define RDS_IB_DEFAULT_RETRY_COUNT	1
 
@@ -43,8 +41,6 @@
 #define RDS_IB_DEFAULT_TIMEOUT          16 /* 4.096 * 2 ^ 16 = 260 msec */
 
 #define RDS_IB_SUPPORTED_PROTOCOLS	0x00000003	/* minor versions supported */
-
-#define RDS_IB_SRQ_POST_BATCH_COUNT     64
 
 #define RDS_IB_GID_FMT             "%2.2x%2.2x:%2.2x%2.2x"
 
@@ -80,7 +76,8 @@ static inline void clear_bit_mb(long nr, unsigned long *flags)
 enum rds_ib_conn_flags {
 	RDS_IB_CQ_ERR,			/* 0x01 */
 	RDS_IB_NEED_SHUTDOWN,		/* 0x02 */
-	RDS_IB_CQ_DESTROY		/* 0x04 */
+	RDS_IB_CQ_DESTROY,		/* 0x04 */
+	RDS_IB_SRQ_IN_USE,		/* 0x08 */
 };
 
 #define RDS_IB_DEFAULT_FREG_PORT_NUM	1
@@ -117,14 +114,18 @@ struct rds_page_frag {
 	struct list_head	f_item;
 	struct lfstack_el	f_cache_entry;
 	struct scatterlist	f_sg[NUM_RDS_RECV_SG];
+	unsigned int		f_sg_composite_size;
 	struct rds_ib_device	*rds_ibdev;
+	struct rds_ib_srq	*rds_srq;
 };
 
 struct rds_ib_incoming {
 	struct list_head	ii_frags;
+	struct list_head	ii_stashed;
 	struct lfstack_el	ii_cache_entry;
 	struct rds_incoming	ii_inc;
 	struct rds_ib_device	*rds_ibdev;
+	struct rds_ib_srq	*rds_srq;
 };
 
 struct rds_ib_cache_head {
@@ -203,7 +204,6 @@ struct rds_ib_recv_work {
 	struct ib_recv_wr	r_wr;
 	struct ib_sge		r_sge[RDS_IB_MAX_SGE];
 	struct rds_ib_connection	*r_ic;
-	int				r_posted;
 };
 
 struct rds_ib_work_ring {
@@ -247,6 +247,7 @@ struct rds_ib_connection {
 
 	struct list_head	ib_node;
 	struct rds_ib_device	*rds_ibdev;
+	struct rds_ib_srq	*rds_srq;
 	struct rds_connection	*conn;
 
 	/* alphabet soup, IBTA style */
@@ -371,8 +372,6 @@ struct rds_ib_connection {
 
 	atomic_t                i_cache_allocs;
 
-	struct completion       i_last_wqe_complete;
-
 	/* Active Bonding */
 	unsigned int		i_active_side;
 
@@ -390,7 +389,6 @@ struct rds_ib_connection {
 	wait_queue_head_t	i_spawned_cm_handlers_wait;
 	int			i_preferred_send_cpu;
 	int			i_preferred_recv_cpu;
-	int			i_preferred_recv_sibling;
 
 	/* For handling delayed release of device related resource. */
 	struct mutex		i_delayed_free_lock;
@@ -405,6 +403,7 @@ struct rds_ib_connection {
 	/* track irq miss */
 	unsigned long		i_irq_miss_ts;
 	struct delayed_work	i_cm_watchdog_w;
+	struct delayed_work	i_last_wqe_watchdog_w;
 	atomic64_t		i_r_read_bytes;
 	atomic64_t		i_r_write_bytes;
 	u64			i_tx_poll_ts;
@@ -430,21 +429,6 @@ struct rds_ib_ipaddr {
 	struct in6_addr		ipaddr;
 	struct rcu_head		rcu_head;
 };
-
-struct rds_ib_srq {
-	struct rds_ib_device       *rds_ibdev;
-	struct ib_srq              *s_srq;
-	struct ib_event_handler    s_event_handler;
-	struct rds_ib_recv_work    *s_recvs;
-	u32                        s_n_wr;
-	struct rds_header          *s_recv_hdrs;
-	u64                        s_recv_hdrs_dma;
-	atomic_t                   s_num_posted;
-	unsigned long              s_refill_gate;
-	struct delayed_work        s_refill_w;
-	struct delayed_work        s_rearm_w;
-};
-
 
 struct rds_ib_conn_drop_work {
 	struct delayed_work             work;
@@ -487,12 +471,36 @@ struct rds_rdma_dev_sock {
 	bool			rrds_dev_released;
 };
 
+struct rds_ib_srq {
+	struct list_head	list;
+	struct cpumask		llc_cpu_mask;
+
+	struct rds_ib_device	*rds_ibdev;
+	unsigned int		max_wr;
+
+	struct ib_srq		*srq;
+	struct rds_header	**recv_hdrs;
+	dma_addr_t		*recv_hdrs_dma;
+	struct scatterlist	*recv_hdrs_sg;
+	struct rds_ib_recv_work	*recvs;
+
+	struct rds_ib_refill_cache cache_incs;
+	struct rds_ib_refill_cache cache_frags;
+
+	unsigned long		*recvs_drained_bitmap;
+	struct delayed_work	refill_work;
+};
+
 struct rds_ib_device {
 	struct list_head	list;
 	struct list_head	ipaddr_list;
 	struct list_head	conn_list;
 	struct ib_device	*dev;
 	struct ib_pd		*pd;
+
+	struct list_head	srqs;
+	struct mutex		srqs_lock;
+
 	struct workqueue_struct	*rid_dev_wq; /* Device work queue */
 
 	bool			rid_mod_unload:1;
@@ -519,7 +527,6 @@ struct rds_ib_device {
 	unsigned int		max_initiator_depth;
 	unsigned int		max_responder_resources;
 	spinlock_t		spinlock;	/* protect the above */
-	struct rds_ib_srq       *srq;
 	struct rds_ib_port      *ports;
 	struct ib_event_handler event_handler;
 	int			*vector_load;
@@ -553,13 +560,6 @@ struct rds_ib_device {
 /* Bitmasks for designated work-arounds */
 enum rds_ib_dev_work_arounds {
 	RDS_IB_DEV_WA_INCORRECT_RNR_TIMER        = 1 << 0,
-};
-
-enum rds_ib_refill_from_tx_strategy {
-	RDS_IB_TX_REFILL_NEVER,
-	RDS_IB_TX_REFILL_LOW,
-	RDS_IB_TX_REFILL_MID,
-	RDS_IB_TX_REFILL_ALWAYS,
 };
 
 #define rdsibdev_to_node(rdsibdev) ibdev_to_node(rdsibdev->dev)
@@ -608,9 +608,6 @@ struct rds_ib_statistics {
 	uint64_t        s_ib_rdma_mr_1m_pool_flush;
 	uint64_t        s_ib_rdma_mr_1m_pool_depleted;
 	uint64_t	s_ib_rdma_flush_mr_pool_avoided;
-	uint64_t        s_ib_srq_lows;
-	uint64_t        s_ib_srq_refills;
-	uint64_t        s_ib_srq_empty_refills;
 	uint64_t	s_ib_recv_added_to_cache;
 	uint64_t	s_ib_recv_removed_from_cache;
 	uint64_t	s_ib_yield_yielding;
@@ -620,6 +617,7 @@ struct rds_ib_statistics {
 	uint64_t	s_ib_yield_accepting;
 	uint64_t	s_ib_yield_success;
 	uint64_t	s_ib_cm_watchdog_triggered;
+	uint64_t	s_ib_last_wqe_watchdog_triggered;
 	uint64_t        s_ib_frwr_registrations;
 	uint64_t        s_ib_frwr_invalidates;
 	uint64_t	s_ib_frwr_conn_qp_timeout;
@@ -628,6 +626,12 @@ struct rds_ib_statistics {
 	uint64_t	s_ib_frag_pages_allocated;
 	uint64_t	s_ib_frag_pages_in_ib_recv_queue;
 	uint64_t	s_ib_frag_pages_in_caches;
+	uint64_t	s_ib_srq_count;
+	uint64_t	s_ib_srq_refill_cq_failures;
+	uint64_t	s_ib_srq_refill_worker_failures;
+	uint64_t	s_ib_frag_alloc_composite;
+	uint64_t	s_ib_frag_alloc_indulgent;
+	uint64_t	s_ib_frag_alloc_conservative;
 };
 
 extern struct workqueue_struct *rds_ib_wq;
@@ -689,8 +693,12 @@ struct rds_ib_device *rds_ib_get_client_data(struct ib_device *device);
 void rds_ib_dev_put(struct rds_ib_device *rds_ibdev);
 void rds_ib_dev_get(struct rds_ib_device *rds_ibdev);
 void rds_ib_nodev_connect(void);
+int rds_ib_alloc_cache(struct rds_ib_refill_cache *cache, bool use_percpu);
+void rds_ib_free_cache(struct rds_ib_refill_cache *cache);
 void rds_ib_free_one_frag(struct rds_page_frag *frag, size_t cache_sz);
 void rds_ib_free_one_inc(struct rds_ib_incoming *inc);
+void rds_ib_free_frag_cache(struct rds_ib_refill_cache *cache, size_t cache_sz);
+void rds_ib_free_inc_cache(struct rds_ib_refill_cache *cache);
 extern struct ib_client rds_ib_client;
 
 extern unsigned int rds_ib_mr_1m_pool_size;
@@ -733,6 +741,20 @@ void rds_ib_conn_destroy_init(struct rds_connection *conn);
 void rds_ib_destroy_fastreg(struct rds_ib_device *rds_ibdev);
 int rds_ib_setup_fastreg(struct rds_ib_device *rds_ibdev);
 void rds_ib_reset_fastreg(struct work_struct *work);
+int rds_ib_alloc_map_hdrs(struct ib_device *dev,
+			  struct rds_header ***_hdrs,
+			  dma_addr_t **_dma,
+			  struct scatterlist **_sg,
+			  char **reason,
+			  const int n,
+			  const int nmbr_hdr_pages,
+			  enum dma_data_direction direction);
+void rds_ib_free_unmap_hdrs(struct ib_device *dev,
+			    struct rds_header ***_hdrs,
+			    dma_addr_t **_dma,
+			    struct scatterlist **_sg,
+			    const int nmbr_hdr_pages,
+			    enum dma_data_direction direction);
 void rds_ib_tasklet_fn_send(unsigned long data);
 void rds_ib_tasklet_fn_recv(unsigned long data);
 void rds_ib_conn_destroy_worker(struct work_struct *_work);
@@ -748,6 +770,10 @@ void rds_ib_get_preferred_cpu_mask(struct cpumask *preferred_cpu_mask_p,
 struct rds_ib_device *rds_ib_get_device(const struct in6_addr *ipaddr);
 int rds_ib_update_ipaddr(struct rds_ib_device *rds_ibdev,
 			 struct in6_addr *ipaddr);
+void rds_ib_alloc_preferred_cpu(int *preferred_cpu_p,
+				struct rds_ib_device *rds_ibdev,
+				int cq_vector);
+void rds_ib_release_preferred_cpu(int *preferred_cpu_p);
 int rds_ib_add_conn(struct rds_ib_device *rds_ibdev,
 		    struct rds_connection *conn);
 void rds_ib_remove_conn(struct rds_ib_device *rds_ibdev, struct rds_connection *conn);
@@ -770,39 +796,45 @@ struct rds_ib_device *rds_rdma_rs_get_device(const struct in6_addr *addr,
 					     struct rds_sock *rs);
 
 /* ib_recv.c */
+extern bool rds_ib_srq_indulgent_allocation;
 extern struct kmem_cache *rds_ib_incoming_slab;
 extern struct kmem_cache *rds_ib_frag_slab;
 extern atomic_t rds_ib_allocation;
 int rds_ib_recv_init(void);
 void rds_ib_recv_exit(void);
 int rds_ib_recv_path(struct rds_conn_path *cp);
-bool rds_ib_recv_need_bufs(struct rds_conn_path *cp);
 int rds_ib_recv_alloc_caches(struct rds_ib_connection *ic, gfp_t gfp);
 void rds_ib_recv_free_caches(struct rds_ib_connection *ic);
 void rds_ib_recv_rebuild_caches(struct rds_ib_connection *ic);
 void rds_ib_recv_free_frag(struct rds_page_frag *frag, int nent);
 void __rds_ib_recv_refill(struct rds_connection *conn, int prefill, gfp_t gfp);
+void rds_ib_srq_refill_worker(struct work_struct *work);
+int rds_ib_recv_refill_one(struct rds_ib_device *rds_ibdev,
+			   struct rds_ib_srq *rds_srq,
+			   struct rds_ib_connection *ic,
+			   struct rds_ib_recv_work *recv,
+			   gfp_t gfp);
 void rds_ib_inc_free(struct rds_incoming *inc);
+void rds_ib_recv_clear_one(struct rds_ib_device *rds_ibdev,
+			   struct rds_ib_connection *ic,
+			   struct rds_ib_recv_work *recv);
 int rds_ib_inc_copy_to_user(struct rds_sock *rs, struct rds_incoming *inc,
 			    struct iov_iter *to);
 void rds_ib_recv_cqe_handler(struct rds_ib_connection *ic,
 			    struct ib_wc *wc,
-			    struct rds_ib_ack_state *state);
+			    struct rds_ib_ack_state *state,
+			    struct list_head *inc_stash);
 void rds_ib_recv_init_ring(struct rds_ib_connection *ic);
 void rds_ib_recv_clear_ring(struct rds_ib_connection *ic);
+int rds_ib_find_srq(struct rds_ib_device *rds_ibdev,
+		    struct rds_ib_connection *ic,
+		    int cpu);
+void rds_ib_free_srq(struct rds_ib_srq *rds_srq);
 void rds_ib_recv_init_ack(struct rds_ib_connection *ic);
 void rds_ib_attempt_ack(struct rds_ib_connection *ic);
 void rds_ib_ack_send_complete(struct rds_ib_connection *ic);
 u64 rds_ib_piggyb_ack(struct rds_ib_connection *ic);
-void rds_ib_srq_refill(struct work_struct *work);
-int rds_ib_srq_prefill_ring(struct rds_ib_device *rds_ibdev);
-void rds_ib_srq_rearm(struct work_struct *work);
 void rds_ib_set_ack(struct rds_ib_connection *ic, u64 seq, int ack_required);
-void rds_ib_srq_process_recv(struct rds_connection *conn,
-			     struct rds_ib_recv_work *recv, u32 data_len,
-			     struct rds_ib_ack_state *state);
-int rds_ib_srq_init(struct rds_ib_device *rds_ibdev);
-void rds_ib_srq_exit(struct rds_ib_device *rds_ibdev);
 static inline int rds_ib_recv_acquire_refill(struct rds_connection *conn)
 {
 	return test_and_set_bit(RDS_RECV_REFILL, &conn->c_flags) == 0;
@@ -819,8 +851,14 @@ static inline int rds_ib_recv_acquire_refill(struct rds_connection *conn)
 		__rds_ib_recv_refill(c, prefill, gfp);		\
 	} else {						\
 		rds_ib_stats_inc(s_ib_rx_refill_lock_taken);	\
+		rds_cond_queue_recv_work(conn->c_path, 0);	\
 	}							\
 } while (false)
+
+static inline bool rds_ib_prq_mode(const struct rds_ib_connection *ic)
+{
+	return ic && !ic->rds_srq;
+}
 
 /* ib_ring.c */
 void rds_ib_ring_init(struct rds_ib_work_ring *ring, u32 nr);
@@ -830,7 +868,6 @@ void rds_ib_ring_free(struct rds_ib_work_ring *ring, u32 val);
 void rds_ib_ring_unalloc(struct rds_ib_work_ring *ring, u32 val);
 int rds_ib_ring_empty(struct rds_ib_work_ring *ring);
 int rds_ib_ring_low(struct rds_ib_work_ring *ring);
-int rds_ib_ring_mid(struct rds_ib_work_ring *ring);
 u32 rds_ib_ring_oldest(struct rds_ib_work_ring *ring);
 u32 rds_ib_ring_completed(struct rds_ib_work_ring *ring, u32 wr_id, u32 oldest);
 extern wait_queue_head_t rds_ib_ring_empty_wait;
@@ -863,10 +900,9 @@ unsigned int rds_ib_stats_info_copy(struct rds_info_iterator *iter,
 void rds_ib_stats_print(const char *where);
 
 /* ib_recv.c */
-extern unsigned int rds_ib_srq_max_wr;
-extern unsigned int rds_ib_srq_hwm_refill;
-extern unsigned int rds_ib_srq_lwm_refill;
-extern unsigned int rds_ib_srq_enabled;
+void rds_ib_process_recv_stash(struct rds_connection *conn,
+			       struct rds_ib_ack_state *state,
+			       struct list_head *inc_stash);
 
 /* ib_sysctl.c */
 int rds_ib_sysctl_init(void);
@@ -886,10 +922,8 @@ extern u32 rds_frwr_ibmr_gc_time;
 extern u32 rds_frwr_ibmr_qrtn_time;
 extern unsigned rds_ib_sysctl_yield_after_ms;
 extern unsigned rds_ib_sysctl_cm_watchdog_ms;
+extern unsigned rds_ib_sysctl_last_wqe_watchdog_ms;
 extern int rds_ib_sysctl_check_conn_addrs;
-extern unsigned int rds_ib_sysctl_refill_from_send;
-extern unsigned int rds_ib_sysctl_ring_low_permille;
-extern unsigned int rds_ib_sysctl_ring_mid_permille;
 extern unsigned int rds_ib_sysctl_frwr_poll_tmout_secs;
 
 #endif

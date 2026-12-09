@@ -404,7 +404,6 @@ modules-core:
 - psample
 - pvpanic
 - pvpanic-mmio
-- qemu_fw_cfg
 - qla2xxx
 - qla4xxx
 - qrtr
@@ -2246,7 +2245,6 @@ modules:
 - s2io
 - samsung-laptop
 - samsung-q10
-- sata_inic162x
 - sata_nv
 - sata_promise
 - sata_qstor

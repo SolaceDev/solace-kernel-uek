@@ -74,8 +74,6 @@ static char *rds_ib_event_type_strings[] = {
 	RDS_IB_EVENT_STRING(LID_CHANGE),
 	RDS_IB_EVENT_STRING(PKEY_CHANGE),
 	RDS_IB_EVENT_STRING(SM_CHANGE),
-	RDS_IB_EVENT_STRING(SRQ_ERR),
-	RDS_IB_EVENT_STRING(SRQ_LIMIT_REACHED),
 	RDS_IB_EVENT_STRING(QP_LAST_WQE_REACHED),
 	RDS_IB_EVENT_STRING(CLIENT_REREGISTER),
 	RDS_IB_EVENT_STRING(GID_CHANGE),
@@ -97,12 +95,10 @@ void set_ib_conn_flag(unsigned long nr, struct rds_ib_connection *ic)
 	smp_mb__after_atomic();
 }
 
-#define ROUNDED_HDR_SIZE roundup_pow_of_two(sizeof(struct rds_header))
-#define HDRS_PER_PAGE 	(PAGE_SIZE / ROUNDED_HDR_SIZE)
 #define NMBR_SEND_HDR_PAGES \
-	((ic->i_send_ring.w_nr + HDRS_PER_PAGE - 1) / HDRS_PER_PAGE)
+	((ic->i_send_ring.w_nr + RDS_HDRS_PER_PAGE - 1) / RDS_HDRS_PER_PAGE)
 #define NMBR_RECV_HDR_PAGES \
-	((ic->i_recv_ring.w_nr + HDRS_PER_PAGE - 1) / HDRS_PER_PAGE)
+	((ic->i_recv_ring.w_nr + RDS_HDRS_PER_PAGE - 1) / RDS_HDRS_PER_PAGE)
 
 static void rds_ib_cancel_cm_watchdog(struct rds_ib_connection *ic, char *reason);
 
@@ -144,6 +140,9 @@ static inline u16 rds_ib_get_frag(unsigned int version, u16 ib_frag)
 	case RDS_MAX_FRAG_SIZE:
 		frag = RDS_MAX_FRAG_SIZE;
 		break;
+	case RDS_COMPOSITE_SGE_FRAG_SIZE:
+		frag = RDS_COMPOSITE_SGE_FRAG_SIZE;
+		break;
 	case SZ_8K:
 		frag = SZ_8K;
 		break;
@@ -160,8 +159,8 @@ void rds_ib_init_frag(unsigned int version)
 	/* Initialise using Host module parameter */
 	ib_init_frag_size = rds_ib_get_frag(version, rds_ib_max_frag);
 
-	pr_debug("RDS/IB: fragment size initialised to %uKB\n",
-		 ib_init_frag_size / SZ_1K);
+	pr_debug("RDS/IB: fragment size initialised to %u\n",
+		 ib_init_frag_size);
 }
 
 /* Update the RDS IB frag size */
@@ -173,10 +172,17 @@ static u16 rds_ib_set_frag_size(struct rds_connection *conn, u16 dp_frag)
 
 	frag = min_t(unsigned int, ib_init_frag_size,
 		     PAGE_ALIGN((ic->i_hca_sge - 1) * PAGE_SIZE));
+	if (!rds_ib_prq_mode(ic) && !rds_ib_srq_indulgent_allocation)
+		frag = min_t(unsigned int, RDS_COMPOSITE_SGE_FRAG_SIZE, frag);
 
 	if (frag != dp_frag) {
 		frag = min_t(unsigned int, dp_frag, frag);
-		ic->i_frag_sz = rds_ib_get_frag(conn->c_version, frag);
+		if (is_power_of_2(frag))
+			/* don't need to work around peer bugs */
+			ic->i_frag_sz = rds_ib_get_frag(conn->c_version, frag);
+		else
+			/* use least common denominator */
+			ic->i_frag_sz = RDS_FRAG_SIZE;
 	} else {
 		ic->i_frag_sz = frag;
 	}
@@ -298,6 +304,8 @@ void rds_ib_cm_connect_complete(struct rds_connection *conn, struct rdma_cm_even
 	__be16 frag_sz = 0;
 	__be64 ack_seq = 0;
 	__be32 credit = 0;
+	s64 elapsed_ms;
+	bool ever_up;
 	u8 major = 0;
 	u8 minor = 0;
 	int err;
@@ -344,22 +352,6 @@ void rds_ib_cm_connect_complete(struct rds_connection *conn, struct rdma_cm_even
 		}
 	}
 
-	pr_notice("RDS/IB: %s conn %p i_cm_id %p, frag %dKB, connected <%pI6c,%pI6c,%d> (down for %u ms) version %u.%u%s%s"
-		 ", scq_vector=%d, preferred_send_cpu=%d, rcq_vector=%d, preferred_recv_cpu=%d\n",
-		  ic->i_active_side ? "Active " : "Passive",
-		  conn, ic->i_cm_id, ic->i_frag_sz / SZ_1K,
-		  &conn->c_laddr, &conn->c_faddr, conn->c_tos,
-		  jiffies_to_msecs(jiffies - conn->c_path->cp_conn_ts_jf),
-		  RDS_PROTOCOL_MAJOR(conn->c_version),
-		  RDS_PROTOCOL_MINOR(conn->c_version),
-		  ic->i_flowctl ? ", flow control" : "",
-		  conn->c_acl_en ? ", ACL Enabled" : "",
-		  ic->i_scq_vector,
-		  ic->i_preferred_send_cpu != WORK_CPU_UNBOUND ? ic->i_preferred_send_cpu : -1,
-		  ic->i_rcq_vector,
-		  ic->i_preferred_recv_cpu != WORK_CPU_UNBOUND ? ic->i_preferred_recv_cpu : -1);
-
-	conn->c_path->cp_conn_ts_jf = jiffies;
 	/* The connection might have been dropped under us*/
 	if (!ic->i_cm_id) {
 		rds_conn_drop(conn, DR_IB_CONN_DROP_RACE, 0);
@@ -376,13 +368,13 @@ void rds_ib_cm_connect_complete(struct rds_connection *conn, struct rdma_cm_even
 	 */
 	rds_ib_send_init_ring(ic);
 
-	if (!rds_ib_srq_enabled)
+	if (rds_ib_prq_mode(ic)) {
 		rds_ib_recv_init_ring(ic);
 
-	/* Post receive buffers - as a side effect, this will update
-	 * the posted credit count. */
-	if (!rds_ib_srq_enabled)
+		/* Post receive buffers - as a side effect, this will update
+		 * the posted credit count. */
 		RDS_IB_RECV_REFILL(conn, 1, GFP_KERNEL, s_ib_rx_refill_from_cm);
+	}
 
 	rds_ib_check_rnr_timer(ic);
 
@@ -407,10 +399,26 @@ void rds_ib_cm_connect_complete(struct rds_connection *conn, struct rdma_cm_even
 
 	rds_ib_cancel_cm_watchdog(ic, "connect complete");
 
-	if (rds_ib_sysctl_ring_mid_permille == 750 && rds_ib_sysctl_max_recv_wr == 1024)
-		rds_ib_sysctl_ring_mid_permille = 375;
+	ever_up = conn->c_path[0].cp_reconnect;
+	elapsed_ms = rds_connect_complete(conn);
+	/* Failed to move state to UP. */
+	if (elapsed_ms < 0)
+		return;
 
-	rds_connect_complete(conn);
+	pr_notice("RDS/IB: %s conn %p i_cm_id %p, frag %dKB, %s <%pI6c,%pI6c,%d> (%s %lld ms) version %u.%u%s%s, scq_vector=%d, preferred_send_cpu=%d, rcq_vector=%d, preferred_recv_cpu=%d\n",
+		  ic->i_active_side ? "Active " : "Passive",
+		  conn, ic->i_cm_id, ic->i_frag_sz / SZ_1K,
+		  ever_up ? "reconnected" : "connected",
+		  &conn->c_laddr, &conn->c_faddr, conn->c_tos,
+		  ever_up ? "down for" : "setup in", elapsed_ms,
+		  RDS_PROTOCOL_MAJOR(conn->c_version),
+		  RDS_PROTOCOL_MINOR(conn->c_version),
+		  ic->i_flowctl ? ", flow control" : "",
+		  conn->c_acl_en ? ", ACL Enabled" : "",
+		  ic->i_scq_vector,
+		  ic->i_preferred_send_cpu != WORK_CPU_UNBOUND ? ic->i_preferred_send_cpu : -1,
+		  ic->i_rcq_vector,
+		  ic->i_preferred_recv_cpu != WORK_CPU_UNBOUND ? ic->i_preferred_recv_cpu : -1);
 
 	atomic64_set(&ic->i_connecting_ts, ktime_get());
 }
@@ -753,7 +761,8 @@ static void poll_scq(struct rds_ib_connection *ic, struct ib_cq *cq,
 
 static void poll_rcq(struct rds_ib_connection *ic, struct ib_cq *cq,
 		     struct ib_wc *wcs,
-		     struct rds_ib_ack_state *ack_state)
+		     struct rds_ib_ack_state *ack_state,
+		     struct list_head *inc_stash)
 {
 	int nr, i;
 	struct ib_wc *wc;
@@ -774,7 +783,7 @@ static void poll_rcq(struct rds_ib_connection *ic, struct ib_cq *cq,
 			rdsdebug("wc wr_id 0x%llx status %u byte_len %u imm_data %u\n",
 				 (unsigned long long)wc->wr_id, wc->status,
 				 wc->byte_len, be32_to_cpu(wc->ex.imm_data));
-			rds_ib_recv_cqe_handler(ic, wc, ack_state);
+			rds_ib_recv_cqe_handler(ic, wc, ack_state, inc_stash);
 		}
 
 		if (ic->i_rx_poll_cq >= RDS_IB_RX_LIMIT)
@@ -861,6 +870,7 @@ static void rds_ib_rx(struct rds_ib_connection *ic)
 {
 	struct rds_connection *conn = ic->conn;
 	struct rds_ib_ack_state ack_state;
+	LIST_HEAD(inc_stash);
 
 	rds_ib_stats_inc(s_ib_tasklet_call);
 
@@ -871,9 +881,11 @@ static void rds_ib_rx(struct rds_ib_connection *ic)
 	memset(&ack_state, 0, sizeof(ack_state));
 
 	ic->i_rx_poll_cq = 0;
-	poll_rcq(ic, ic->i_rcq, ic->i_recv_wc, &ack_state);
+	poll_rcq(ic, ic->i_rcq, ic->i_recv_wc, &ack_state, &inc_stash);
 	ib_req_notify_cq(ic->i_rcq, IB_CQ_SOLICITED);
-	poll_rcq(ic, ic->i_rcq, ic->i_recv_wc, &ack_state);
+	poll_rcq(ic, ic->i_rcq, ic->i_recv_wc, &ack_state, &inc_stash);
+
+	rds_ib_process_recv_stash(conn, &ack_state, &inc_stash);
 
 	if (ack_state.ack_next_valid)
 		rds_ib_set_ack(ic, ack_state.ack_next, ack_state.ack_required);
@@ -883,19 +895,6 @@ static void rds_ib_rx(struct rds_ib_connection *ic)
 	}
 	if (rds_conn_up(conn))
 		rds_ib_attempt_ack(ic);
-
-	if (rds_ib_srq_enabled) {
-		struct rds_ib_device *rds_ibdev = ic->rds_ibdev;
-		if (rds_ibdev &&
-		    (atomic_read(&rds_ibdev->srq->s_num_posted) < rds_ib_srq_hwm_refill) &&
-		    !test_and_set_bit(0, &rds_ibdev->srq->s_refill_gate))
-			rds_queue_delayed_work_on(&conn->c_path[0],
-						  ic->i_preferred_recv_cpu,
-						  conn->c_path[0].cp_wq,
-						  &rds_ibdev->srq->s_refill_w,
-						  0,
-						  "srq refill");
-	}
 
 	if (ic->i_rx_poll_cq >= RDS_IB_RX_LIMIT) {
 		ic->i_rx_w.ic = ic;
@@ -991,6 +990,50 @@ static void rds_ib_cm_watchdog_handler(struct work_struct *work)
 	rds_ib_stats_inc(s_ib_cm_watchdog_triggered);
 }
 
+static void rds_ib_arm_last_wqe_watchdog(struct rds_ib_connection *ic)
+{
+	unsigned last_wqe_watchdog_ms = rds_ib_sysctl_last_wqe_watchdog_ms;
+
+	if (!last_wqe_watchdog_ms)
+		return;
+
+	trace_rds_ib_queue_work(ic->rds_ibdev, rds_aux_wq,
+				&ic->i_last_wqe_watchdog_w.work,
+				msecs_to_jiffies(last_wqe_watchdog_ms),
+				"arm last-wqe watchdog");
+
+	queue_delayed_work(rds_aux_wq, &ic->i_last_wqe_watchdog_w,
+			   msecs_to_jiffies(last_wqe_watchdog_ms));
+}
+
+static void rds_ib_cancel_last_wqe_watchdog(struct rds_ib_connection *ic, char *reason)
+{
+	trace_rds_ib_queue_cancel_work(ic->rds_ibdev, rds_aux_wq,
+				       &ic->i_last_wqe_watchdog_w.work, 0, reason);
+
+	cancel_delayed_work(&ic->i_last_wqe_watchdog_w);
+}
+
+static void rds_ib_last_wqe_watchdog_handler(struct work_struct *work)
+{
+	struct rds_ib_connection *ic = container_of(work,
+						    struct rds_ib_connection,
+						    i_last_wqe_watchdog_w.work);
+	struct rds_connection *conn = ic->conn;
+
+	if (!test_bit(RDS_IB_SRQ_IN_USE, &ic->i_flags))
+		return;
+
+	pr_warn("RDS/IB: last-wqe missing watchdog triggered on connection <%pI6c,%pI6c,%d>\n",
+		&conn->c_laddr, &conn->c_faddr, conn->c_tos);
+
+	clear_bit_mb(RDS_IB_SRQ_IN_USE, &ic->i_flags);
+	if (test_bit(RDS_SHUTDOWN_WAITING, &conn->c_path->cp_flags))
+		mod_delayed_work(conn->c_path->cp_wq, &conn->c_path->cp_down_wait_w, 0);
+
+	rds_ib_stats_inc(s_ib_last_wqe_watchdog_triggered);
+}
+
 static void rds_ib_qp_event_handler(struct ib_event *event, void *data)
 {
 	struct rds_connection *conn = data;
@@ -1004,7 +1047,9 @@ static void rds_ib_qp_event_handler(struct ib_event *event, void *data)
 		rdma_notify(ic->i_cm_id, IB_EVENT_COMM_EST);
 		break;
 	case IB_EVENT_QP_LAST_WQE_REACHED:
-		complete(&ic->i_last_wqe_complete);
+		clear_bit_mb(RDS_IB_SRQ_IN_USE, &ic->i_flags);
+		if (test_bit(RDS_SHUTDOWN_WAITING, &conn->c_path->cp_flags))
+			mod_delayed_work(conn->c_path->cp_wq, &conn->c_path->cp_down_wait_w, 0);
 		break;
 	default:
 		rds_conn_drop(conn, DR_IB_QP_EVENT, 0);
@@ -1029,7 +1074,7 @@ static int rds_ib_get_load(int *tos_row, u8 tos)
 static inline int ibdev_get_unused_vector(struct rds_ib_device *rds_ibdev, u8 tos,
 					  int sibling_vector)
 {
-	struct cpumask *l3_cpu_mask_p = NULL;
+	struct cpumask *llc_cpu_mask_p = NULL;
 	struct cpumask cpu_mask;
 	struct cpu_cacheinfo *cache_p;
 	int *tos_row, load;
@@ -1037,7 +1082,7 @@ static inline int ibdev_get_unused_vector(struct rds_ib_device *rds_ibdev, u8 to
 	int index, min, i;
 
 	/* try to allocate a vector pointing to a CPU that belongs
-	 * to the same L3 cache, if sibling_vector >= 0 with CQ-preference
+	 * to the same last-level cache, if sibling_vector >= 0 with CQ-preference
 	 */
 	if (sibling_vector >= 0 &&
 	    (rds_ib_preferred_cpu & RDS_IB_PREFER_CPU_CQ))
@@ -1052,8 +1097,8 @@ static inline int ibdev_get_unused_vector(struct rds_ib_device *rds_ibdev, u8 to
 			cpu = cpumask_first(&cpu_mask);
 
 			cache_p = get_cpu_cacheinfo(cpu);
-			if (cache_p && cache_p->num_leaves > 3)
-				l3_cpu_mask_p = &cache_p->info_list[3].shared_cpu_map;
+			if (cache_p && cache_p->num_leaves > 0)
+				llc_cpu_mask_p = &cache_p->info_list[cache_p->num_leaves - 1].shared_cpu_map;
 		}
 	}
  
@@ -1063,13 +1108,13 @@ static inline int ibdev_get_unused_vector(struct rds_ib_device *rds_ibdev, u8 to
 	min = -1;
 
 	/* try to find a sibling with lowest load first */
-	if (l3_cpu_mask_p) {
+	if (llc_cpu_mask_p) {
 		for (i = rds_ibdev->dev->num_comp_vectors - 1; i >= 0; i--) {
 			irqn = ib_get_vector_irqn(rds_ibdev->dev, i);
 			rds_ib_get_preferred_cpu_mask(&cpu_mask,
 						      irqn, rdsibdev_to_node(rds_ibdev));
 
-			if (!cpumask_intersects(&cpu_mask, l3_cpu_mask_p))
+			if (!cpumask_intersects(&cpu_mask, llc_cpu_mask_p))
 				continue;
 
 			tos_row = rds_ibdev->vector_load + i * RDS_IB_NMBR_TOS_ROWS;
@@ -1121,8 +1166,18 @@ static inline void ibdev_put_vector(struct rds_ib_device *rds_ibdev, int index, 
 	mutex_unlock(&rds_ibdev->vector_load_lock);
 }
 
+static void rds_ib_update_cq_vector(int *vector_p,
+				    struct rds_ib_device *rds_ibdev,
+				    u8 tos, int sibling_vector)
+{
+	if (*vector_p < 0)
+		*vector_p = ibdev_get_unused_vector(rds_ibdev, tos, sibling_vector);
+	else
+		ibdev_get_vector(rds_ibdev, *vector_p, tos);
+}
+
 static void rds_ib_check_cq(struct ib_device *dev, struct rds_ib_device *rds_ibdev,
-			    int *vector, int sibling_vector,
+			    int vector,
 			    struct ib_cq **cqp, unsigned int *cq_entriesp,
 			    ib_comp_handler comp_handler,
 			    void (*event_handler)(struct ib_event *, void *),
@@ -1150,14 +1205,10 @@ static void rds_ib_check_cq(struct ib_device *dev, struct rds_ib_device *rds_ibd
 
 
 	cq_attr.cqe = n;
-	if (*vector < 0)
-		*vector = ibdev_get_unused_vector(rds_ibdev, tos, sibling_vector);
-	else
-		ibdev_get_vector(rds_ibdev, *vector, tos);
-	cq_attr.comp_vector = *vector;
+	cq_attr.comp_vector = vector;
 	*cqp = ib_create_cq(dev, comp_handler, event_handler, ctx, &cq_attr);
 	if (IS_ERR(*cqp)) {
-		ibdev_put_vector(rds_ibdev, *vector, tos);
+		ibdev_put_vector(rds_ibdev, vector, tos);
 		rdsdebug("ib_create_cq %s failed: %ld\n", str, PTR_ERR(*cqp));
 	}
 	*cq_entriesp = n;
@@ -1216,12 +1267,12 @@ static void rds_rdma_conn_delayed_free_worker(struct work_struct *work)
 	rds_ib_dev_put(rds_ibdev);
 }
 
-static void rds_ib_free_unmap_hdrs(struct ib_device *dev,
-				   struct rds_header ***_hdrs,
-				   dma_addr_t **_dma,
-				   struct scatterlist **_sg,
-				   const int nmbr_hdr_pages,
-				   enum dma_data_direction direction)
+void rds_ib_free_unmap_hdrs(struct ib_device *dev,
+			    struct rds_header ***_hdrs,
+			    dma_addr_t **_dma,
+			    struct scatterlist **_sg,
+			    const int nmbr_hdr_pages,
+			    enum dma_data_direction direction)
 {
 	struct rds_header **hdrs = *_hdrs;
 	struct scatterlist *sg = *_sg;
@@ -1242,14 +1293,14 @@ static void rds_ib_free_unmap_hdrs(struct ib_device *dev,
 	*_hdrs = NULL;
 }
 
-static int rds_ib_alloc_map_hdrs(struct ib_device *dev,
-				 struct rds_header ***_hdrs,
-				 dma_addr_t **_dma,
-				 struct scatterlist **_sg,
-				 char **reason,
-				 const int n,
-				 const int nmbr_hdr_pages,
-				 enum dma_data_direction direction)
+int rds_ib_alloc_map_hdrs(struct ib_device *dev,
+			  struct rds_header ***_hdrs,
+			  dma_addr_t **_dma,
+			  struct scatterlist **_sg,
+			  char **reason,
+			  const int n,
+			  const int nmbr_hdr_pages,
+			  enum dma_data_direction direction)
 {
 	struct rds_header **hdrs;
 	struct scatterlist *sg;
@@ -1304,12 +1355,12 @@ static int rds_ib_alloc_map_hdrs(struct ib_device *dev,
 		}
 	}
 
-	for (i = 0, j = 0; i < nmbr_hdr_pages; i++, j += HDRS_PER_PAGE)
-		for (k = 0; k < HDRS_PER_PAGE; k++) {
+	for (i = 0, j = 0; i < nmbr_hdr_pages; i++, j += RDS_HDRS_PER_PAGE)
+		for (k = 0; k < RDS_HDRS_PER_PAGE; k++) {
 			if (j + k >= n)
 				break;
-			hdrs[j + k] = (struct rds_header *)(sg_virt(sg + i) + k * ROUNDED_HDR_SIZE);
-			dma[j + k] = sg_dma_address(sg + i) + k * ROUNDED_HDR_SIZE;
+			hdrs[j + k] = (struct rds_header *)(sg_virt(sg + i) + k * RDS_ROUNDED_HDR_SIZE);
+			dma[j + k] = sg_dma_address(sg + i) + k * RDS_ROUNDED_HDR_SIZE;
 		}
 
 	return 0;
@@ -1395,6 +1446,9 @@ static void __rds_rdma_conn_dev_rele(struct rds_ib_connection *ic)
 
 	ic->i_pd = NULL;
 	ic->i_mr = NULL;
+
+	rds_ib_release_preferred_cpu(&ic->i_preferred_recv_cpu);
+	rds_ib_release_preferred_cpu(&ic->i_preferred_send_cpu);
 
 	/* Move connection back to the nodev list. */
 	rds_ib_remove_conn(rds_ibdev, ic->conn);
@@ -1482,8 +1536,25 @@ static int rds_ib_setup_qp(struct rds_connection *conn)
 		WARN_ON(ic->i_scq);
 	}
 
+	ic->i_scq_isolate_warned = false;
+	ic->i_rcq_isolate_warned = false;
+
+	rds_ib_update_cq_vector(&ic->i_scq_vector, rds_ibdev, conn->c_tos, -1);
+	rds_ib_alloc_preferred_cpu(&ic->i_preferred_send_cpu,
+				   rds_ibdev, ic->i_scq_vector);
+
+	rds_ib_update_cq_vector(&ic->i_rcq_vector, rds_ibdev, conn->c_tos, ic->i_scq_vector);
+	rds_ib_alloc_preferred_cpu(&ic->i_preferred_recv_cpu,
+				   rds_ibdev, ic->i_rcq_vector);
+
+	ret = rds_ib_find_srq(rds_ibdev, ic, ic->i_preferred_recv_cpu);
+	if (ret) {
+		reason = "rds_ib_find_srq failed";
+		goto out;
+	}
+
 	rds_ib_check_cq(dev, rds_ibdev,
-			&ic->i_scq_vector, -1,
+			ic->i_scq_vector,
 			&ic->i_scq, &ic->i_scq_entries,
 			rds_ib_cq_comp_handler_send,
 			rds_ib_cq_event_handler, conn,
@@ -1498,11 +1569,11 @@ static int rds_ib_setup_qp(struct rds_connection *conn)
 	ic->i_cq_last_seen_send_irqn = ib_get_vector_irqn(dev, ic->i_scq_vector);
 
 	rds_ib_check_cq(dev, rds_ibdev,
-			&ic->i_rcq_vector, ic->i_scq_vector,
+			ic->i_rcq_vector,
 			&ic->i_rcq, &ic->i_rcq_entries,
 			rds_ib_cq_comp_handler_recv,
 			rds_ib_cq_event_handler, conn,
-			rds_ib_srq_enabled ? rds_ib_srq_max_wr - 1 : ic->i_recv_ring.w_nr,
+			rds_ib_prq_mode(ic) ? ic->i_recv_ring.w_nr : ic->rds_srq->max_wr,
 			"recv", conn->c_tos);
 	if (IS_ERR(ic->i_rcq)) {
 		reason = "rds_ib_check_cq for recv failed";
@@ -1537,11 +1608,8 @@ static int rds_ib_setup_qp(struct rds_connection *conn)
 	qp_attr.qp_type = IB_QPT_RC;
 	qp_attr.send_cq = ic->i_scq;
 	qp_attr.recv_cq = ic->i_rcq;
-
-	if (rds_ib_srq_enabled) {
-		qp_attr.cap.max_recv_wr = 0;
-		qp_attr.srq = rds_ibdev->srq->s_srq;
-	}
+	if (ic->rds_srq)
+		qp_attr.srq = ic->rds_srq->srq;
 
 	ic->i_hca_sge = rds_ibdev->max_sge;
 	/*
@@ -1624,6 +1692,9 @@ static int rds_ib_setup_qp(struct rds_connection *conn)
 		goto recv_hdrs_out;
 	}
 
+	if (!rds_ib_prq_mode(ic))
+		set_bit_mb(RDS_IB_SRQ_IN_USE, &ic->i_flags);
+
 	rdsdebug("conn %p pd %p mr %p cq %p\n", conn, ic->i_pd, ic->i_mr, ic->i_rcq);
 
 	goto out;
@@ -1671,6 +1742,8 @@ out:
 	 * the conn will be dropped.
 	 */
 	if (ret) {
+		rds_ib_release_preferred_cpu(&ic->i_preferred_recv_cpu);
+		rds_ib_release_preferred_cpu(&ic->i_preferred_send_cpu);
 		if (ic->i_sends) {
 			vfree(ic->i_sends);
 			ic->i_sends = NULL;
@@ -2328,7 +2401,7 @@ int rds_ib_conn_preferred_cpu(struct rds_connection *conn, bool in_send_path)
 	if (!ic)
 		return WORK_CPU_UNBOUND;
 
-	return in_send_path ? ic->i_preferred_send_cpu : ic->i_preferred_recv_sibling;
+	return in_send_path ? ic->i_preferred_send_cpu : ic->i_preferred_recv_cpu;
 }
 
 bool rds_ib_conn_has_alt_conn(struct rds_connection *conn)
@@ -2517,6 +2590,9 @@ void rds_ib_conn_path_shutdown_prepare(struct rds_conn_path *cp)
 
 	rds_ib_cancel_cm_watchdog(ic, "conn path shutdown prepare");
 
+	if (test_bit(RDS_IB_SRQ_IN_USE, &ic->i_flags))
+		rds_ib_arm_last_wqe_watchdog(ic);
+
 	if (ic->i_cm_id) {
 		int err;
 		err = rdma_disconnect(ic->i_cm_id);
@@ -2528,17 +2604,6 @@ void rds_ib_conn_path_shutdown_prepare(struct rds_conn_path *cp)
 				ic->rds_ibdev->dev : NULL, ic->rds_ibdev,
 				conn, ic, "failed to disconnect", err);
 
-		} else if (rds_ib_srq_enabled && ic->rds_ibdev) {
-			/*
-			   wait for the last wqe to complete, then schedule
-			   the recv work to drain the RX CQ.
-			*/
-			wait_for_completion(&ic->i_last_wqe_complete);
-			if (rds_ib_preferred_cpu & RDS_IB_PREFER_CPU_TASKLET)
-				tasklet_schedule(&ic->i_rtasklet);
-			else
-				queue_work_on(smp_processor_id(),
-					      rds_evt_wq, &ic->i_recv_w);
 		}
 	}
 }
@@ -2554,7 +2619,8 @@ unsigned long rds_ib_conn_path_shutdown_check_wait(struct rds_conn_path *cp)
 		 (atomic_read(&ic->i_signaled_sends) == 0) &&
 		 (atomic_read(&ic->i_fastreg_wrs) ==
 		  RDS_IB_DEFAULT_FREG_WR) &&
-		 !test_bit(IB_ACK_IN_FLIGHT, &ic->i_ack_flags))) ? 0
+		 !test_bit(IB_ACK_IN_FLIGHT, &ic->i_ack_flags) &&
+		 !test_bit(RDS_IB_SRQ_IN_USE, &ic->i_flags))) ? 0
 		: msecs_to_jiffies(1000);
 }
 
@@ -2567,7 +2633,8 @@ void rds_ib_conn_path_shutdown_tidy_up(struct rds_conn_path *cp)
 	    test_bit(IB_ACK_IN_FLIGHT, &ic->i_ack_flags))
 		rds_ib_tx(ic);
 
-	if (!rds_ib_ring_empty(&ic->i_recv_ring)) {
+	if (!rds_ib_prq_mode(ic) ||
+	    !rds_ib_ring_empty(&ic->i_recv_ring)) {
 		spin_lock_bh(&ic->i_rx_lock);
 		rds_ib_rx(ic);
 		spin_unlock_bh(&ic->i_rx_lock);
@@ -2580,12 +2647,24 @@ void rds_ib_conn_path_shutdown_final(struct rds_conn_path *cp)
 	struct rds_ib_connection *ic = conn->c_transport_data;
 	struct rdma_cm_id *cm_id;
 
+	rds_ib_cancel_last_wqe_watchdog(ic, "final shutdown");
+
 	if (test_and_clear_bit(RDS_USER_RESET, &cp->cp_flags))
 		set_ib_conn_flag(RDS_IB_CQ_DESTROY, ic);
 
 	if (ic->i_cm_id) {
 		wait_event(ic->i_spawned_cm_handlers_wait,
 			   atomic_read(&ic->i_spawned_cm_handlers_count) == 0);
+
+		/* In SRQ-mode the CQ must be drained after
+		 * IB_EVENT_QP_LAST_WQE_REACHED and before
+		 * the QP is destroyed.
+		 */
+		if (!rds_ib_prq_mode(ic) && ic->i_cm_id->qp) {
+			spin_lock_bh(&ic->i_rx_lock);
+			rds_ib_rx(ic);
+			spin_unlock_bh(&ic->i_rx_lock);
+		}
 
 		cancel_delayed_work_sync(&ic->i_cq_follow_send_affinity_w);
 		cancel_delayed_work_sync(&ic->i_cq_follow_recv_affinity_w);
@@ -2678,12 +2757,11 @@ void rds_ib_conn_path_shutdown_final(struct rds_conn_path *cp)
 
 	vfree(ic->i_sends);
 	ic->i_sends = NULL;
-	if (!rds_ib_srq_enabled)
-		vfree(ic->i_recvs);
+	vfree(ic->i_recvs);
 
 	ic->i_recvs = NULL;
 
-	reinit_completion(&ic->i_last_wqe_complete);
+	clear_bit_mb(RDS_IB_SRQ_IN_USE, &ic->i_flags);
 
 	ic->i_active_side = 0;
 }
@@ -2763,8 +2841,6 @@ int rds_ib_conn_alloc(struct rds_connection *conn, gfp_t gfp)
 	ic->conn = conn;
 	conn->c_transport_data = ic;
 
-	init_completion(&ic->i_last_wqe_complete);
-
 	INIT_DELAYED_WORK(&ic->i_rx_w.work, rds_ib_rx_handler);
 
 	atomic_set(&ic->i_spawned_cm_handlers_count, 0);
@@ -2782,6 +2858,7 @@ int rds_ib_conn_alloc(struct rds_connection *conn, gfp_t gfp)
 	ic->i_preferred_recv_cpu = WORK_CPU_UNBOUND;
 
 	INIT_DELAYED_WORK(&ic->i_cm_watchdog_w, rds_ib_cm_watchdog_handler);
+	INIT_DELAYED_WORK(&ic->i_last_wqe_watchdog_w, rds_ib_last_wqe_watchdog_handler);
 	INIT_DELAYED_WORK(&ic->i_cq_follow_send_affinity_w, rds_ib_cq_follow_send_affinity);
 	INIT_DELAYED_WORK(&ic->i_cq_follow_recv_affinity_w, rds_ib_cq_follow_recv_affinity);
 

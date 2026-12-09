@@ -765,15 +765,20 @@ struct vm_area_struct {
 	 * Can only be written (using WRITE_ONCE()) while holding both:
 	 *  - mmap_lock (in write mode)
 	 *  - vm_lock->lock (in write mode)
+	 * The one exception is __mm_reset_vma_seqcounts(), which stores zero
+	 * (an even value, which can never indicate a write lock) under the
+	 * mmap write lock alone once the mm seqcount has wrapped, so a reader
+	 * holding only vm_lock->lock may observe the value change from odd to
+	 * zero.
 	 * Can be read reliably while holding one of:
 	 *  - mmap_lock (in read or write mode)
-	 *  - vm_lock->lock (in read or write mode)
+	 *  - vm_lock->lock (in write mode)
 	 * Can be read unreliably (using READ_ONCE()) for pessimistic bailout
 	 * while holding nothing (except RCU to keep the VMA struct allocated).
 	 *
-	 * This sequence counter is explicitly allowed to overflow; sequence
-	 * counter reuse can only lead to occasional unnecessary use of the
-	 * slowpath.
+	 * Assigned the (odd) mm seqcount on write lock and not updated on
+	 * unlock, so a stale value would alias the mm seqcount again 2^31 write
+	 * lock/unlock cycles later. The reset described above prevents this.
 	 */
 	UEK_KABI_REPLACE(int vm_lock_seq, unsigned int vm_lock_seq)
 	/* Unstable RCU readers are allowed to read this. */
@@ -964,7 +969,6 @@ struct mm_struct {
 		UEK_KABI_REPLACE(int mm_lock_seq, seqcount_t mm_lock_seq)
 #endif
 
-
 		unsigned long hiwater_rss; /* High-watermark of RSS usage */
 		unsigned long hiwater_vm;  /* High-water virtual memory usage */
 
@@ -1098,7 +1102,11 @@ struct mm_struct {
 #endif /* CONFIG_LRU_GEN_WALKS_MMU */
 	} __randomize_layout;
 
-	UEK_KABI_RESERVE(1)
+#ifdef CONFIG_FUTEX
+		UEK_KABI_USE(1, atomic64_t futex_unique_id)
+#else
+		UEK_KABI_RESERVE(1)
+#endif
 	UEK_KABI_RESERVE(2)
 	UEK_KABI_RESERVE(3)
 	UEK_KABI_RESERVE(4)

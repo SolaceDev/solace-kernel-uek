@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2006, 2023, Oracle and/or its affiliates.
+ * Copyright (c) 2006, 2020 Oracle and/or its affiliates.
  *
  * This software is available to you under a choice of one of two
  * licenses.  You may choose to be licensed under the terms of the GNU
@@ -100,20 +100,9 @@ u32 rds_dev_free_wait_ms = 10000;
 unsigned rds_ib_sysctl_yield_after_ms = 2000;
 
 unsigned rds_ib_sysctl_cm_watchdog_ms = 0;
+unsigned rds_ib_sysctl_last_wqe_watchdog_ms = 0;
 
 int rds_ib_sysctl_check_conn_addrs = 1;
-
-unsigned int rds_ib_sysctl_refill_from_send = RDS_IB_TX_REFILL_MID;
-static unsigned int rds_ib_sysctl_refill_from_send_min = RDS_IB_TX_REFILL_NEVER;
-static unsigned int rds_ib_sysctl_refill_from_send_max = RDS_IB_TX_REFILL_ALWAYS;
-
-unsigned int rds_ib_sysctl_ring_low_permille = 250;
-static unsigned int rds_ib_sysctl_ring_low_permille_min = 1;
-static unsigned int rds_ib_sysctl_ring_low_permille_max = 1000;
-
-unsigned int rds_ib_sysctl_ring_mid_permille = 375;
-static unsigned int rds_ib_sysctl_ring_mid_permille_min = 1;
-static unsigned int rds_ib_sysctl_ring_mid_permille_max = 1000;
 
 unsigned int rds_ib_sysctl_frwr_poll_tmout_secs = 10;
 static unsigned int rds_ib_sysctl_frwr_poll_tmout_secs_min = 1;
@@ -229,38 +218,18 @@ static struct ctl_table rds_ib_sysctl_table[] = {
 		.proc_handler   = proc_douintvec,
 	},
 	{
+		.procname       = "last_wqe_watchdog_ms",
+		.data           = &rds_ib_sysctl_last_wqe_watchdog_ms,
+		.maxlen         = sizeof(rds_ib_sysctl_last_wqe_watchdog_ms),
+		.mode           = 0644,
+		.proc_handler   = proc_douintvec,
+	},
+	{
 		.procname	= "check_conn_addrs",
 		.data		= &rds_ib_sysctl_check_conn_addrs,
 		.maxlen		= sizeof(rds_ib_sysctl_check_conn_addrs),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
-	},
-	{
-		.procname       = "refill_from_send",
-		.data           = &rds_ib_sysctl_refill_from_send,
-		.maxlen         = sizeof(rds_ib_sysctl_refill_from_send),
-		.mode           = 0644,
-		.proc_handler   = proc_douintvec_minmax,
-		.extra1         = &rds_ib_sysctl_refill_from_send_min,
-		.extra2         = &rds_ib_sysctl_refill_from_send_max,
-	},
-	{
-		.procname       = "ring_low_permille",
-		.data           = &rds_ib_sysctl_ring_low_permille,
-		.maxlen         = sizeof(rds_ib_sysctl_ring_low_permille),
-		.mode           = 0644,
-		.proc_handler   = proc_douintvec_minmax,
-		.extra1         = &rds_ib_sysctl_ring_low_permille_min,
-		.extra2         = &rds_ib_sysctl_ring_low_permille_max,
-	},
-	{
-		.procname       = "ring_mid_permille",
-		.data           = &rds_ib_sysctl_ring_mid_permille,
-		.maxlen         = sizeof(rds_ib_sysctl_ring_mid_permille),
-		.mode           = 0644,
-		.proc_handler   = proc_douintvec_minmax,
-		.extra1         = &rds_ib_sysctl_ring_mid_permille_min,
-		.extra2         = &rds_ib_sysctl_ring_mid_permille_max,
 	},
 	{
 		.procname       = "frwr_poll_timeout_secs",

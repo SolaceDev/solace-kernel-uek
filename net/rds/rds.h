@@ -100,9 +100,13 @@ enum {
 #define ceil(x, y) \
 	({ unsigned long __x = (x), __y = (y); (__x + __y - 1) / __y; })
 
+#define RDS_ROUNDED_HDR_SIZE	roundup_pow_of_two(sizeof(struct rds_header))
+#define RDS_HDRS_PER_PAGE	(PAGE_SIZE / RDS_ROUNDED_HDR_SIZE)
+
 #define RDS_FRAG_SHIFT	12
 #define RDS_FRAG_SIZE	((unsigned int)(1 << RDS_FRAG_SHIFT))
 #define RDS_MAX_FRAG_SIZE	SZ_16K
+#define RDS_COMPOSITE_SGE_FRAG_SIZE	(RDS_MAX_FRAG_SIZE - sizeof(struct rds_header))
 
 /* Used to limit both RDMA and non-RDMA RDS message to 1MB */
 #define RDS_MAX_MSG_SIZE	((unsigned int)(1 << 20))
@@ -343,7 +347,8 @@ struct rds_conn_path {
 
 	/* when was this connection started */
 	uint64_t		cp_conn_start_jf;
-	uint64_t		cp_conn_ts_jf;
+	spinlock_t		cp_conn_time_lock;
+	ktime_t			cp_conn_ts;
 
 	/* Re-connect stall diagnostics */
 	unsigned long		cp_reconn_flags;
@@ -606,6 +611,7 @@ struct rds_incoming {
 	struct list_head	i_item;
 	struct rds_connection	*i_conn;
 	struct rds_conn_path	*i_conn_path;
+	struct rds_transport	*i_trans;
 	struct rds_header	i_hdr;
 	unsigned long		i_rx_jiffies;
 	struct in6_addr		i_saddr;
@@ -855,7 +861,6 @@ struct rds_transport {
 	int (*recv_path)(struct rds_conn_path *cp);
 	int (*inc_copy_to_user)(struct rds_sock *rs, struct rds_incoming *inc,
 				struct iov_iter *to);
-	bool (*recv_need_bufs)(struct rds_conn_path *cp);
 	void (*inc_free)(struct rds_incoming *inc);
 
 	int (*cm_handle_connect)(struct rdma_cm_id *cm_id,
@@ -1518,10 +1523,12 @@ int rds_page_remainder_alloc(struct scatterlist *scat, unsigned long bytes,
 void rds_page_exit(void);
 
 /* recv.c */
-void rds_inc_init(struct rds_incoming *inc, struct rds_connection *conn,
-		  struct in6_addr *saddr);
+void rds_inc_init(struct rds_incoming *inc,
+		  struct rds_connection *conn,
+		  struct rds_transport *trans,
+		  const struct in6_addr *saddr);
 void rds_inc_path_init(struct rds_incoming *inc, struct rds_conn_path *conn,
-		       struct in6_addr *saddr);
+		       const struct in6_addr *saddr);
 void rds_inc_addref(struct rds_incoming *inc);
 void rds_inc_put(struct rds_incoming *inc);
 void rds_recv_incoming(struct rds_connection *conn, struct in6_addr *saddr,
@@ -1651,8 +1658,8 @@ void rds_conn_reap_worker(struct work_struct *work);
 void rds_send_worker(struct work_struct *);
 void rds_recv_worker(struct work_struct *);
 void rds_hb_worker(struct work_struct *);
-void rds_connect_path_complete(struct rds_conn_path *cp, int curr);
-void rds_connect_complete(struct rds_connection *conn);
+s64 rds_connect_path_complete(struct rds_conn_path *cp, int curr);
+s64 rds_connect_complete(struct rds_connection *conn);
 int rds_addr_cmp(const struct in6_addr *a1, const struct in6_addr *a2);
 bool rds_queue_cancel_work(struct rds_conn_path *cp,
 			   struct delayed_work *dwork,

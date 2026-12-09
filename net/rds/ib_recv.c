@@ -32,6 +32,7 @@
  */
 #include <linux/kernel.h>
 #include <linux/vmalloc.h>
+#include <linux/cacheinfo.h>
 #include <linux/pci.h>
 #include <linux/dma-mapping.h>
 #include <linux/sched/clock.h>
@@ -43,26 +44,39 @@
 #include "ib.h"
 #include "rds_single_path.h"
 
-unsigned int rds_ib_srq_max_wr = RDS_IB_DEFAULT_SRQ_MAX_WR;
-unsigned int rds_ib_srq_hwm_refill = RDS_IB_DEFAULT_SRQ_HWM_REFILL;
-unsigned int rds_ib_srq_lwm_refill = RDS_IB_DEFAULT_SRQ_LWM_REFILL;
-unsigned int rds_ib_srq_enabled = 0;
+static bool rds_ib_srq_enabled;
+static bool rds_ib_per_llc_srq = true;
+bool rds_ib_srq_indulgent_allocation = true;
+static unsigned int rds_ib_srq_max_wr = RDS_IB_DEFAULT_SRQ_RECV_WR;
+static unsigned int rds_ib_srq_max_cached_factor = 10;
+
+module_param(rds_ib_srq_enabled, bool, 0444);
+module_param(rds_ib_per_llc_srq, bool, 0444);
+module_param(rds_ib_srq_indulgent_allocation, bool, 0444);
+module_param(rds_ib_srq_max_wr, uint, 0444);
+module_param(rds_ib_srq_max_cached_factor, uint, 0444);
+
 unsigned int rds_ib_cache_max_percpu = 1024;
 
-module_param(rds_ib_srq_enabled, int, 0444);
-MODULE_PARM_DESC(rds_ib_srq_enabled, "Set to enabled SRQ");
-module_param(rds_ib_srq_max_wr, int, 0444);
-MODULE_PARM_DESC(rds_ib_srq_max_wr, "Max number of SRQ WRs");
-module_param(rds_ib_srq_hwm_refill, int, 0444);
-MODULE_PARM_DESC(rds_ib_srq_hwm_refill, "SRQ HWM refill");
-module_param(rds_ib_srq_lwm_refill, int, 0444);
-MODULE_PARM_DESC(rds_ib_srq_lwm_refill, "SRQ LWM refill");
 module_param(rds_ib_cache_max_percpu, int, 0444);
 MODULE_PARM_DESC(rds_ib_cache_max_percpu, "Max entries in percpu-cache");
 
 struct kmem_cache *rds_ib_incoming_slab;
 struct kmem_cache *rds_ib_frag_slab;
 atomic_t rds_ib_allocation = ATOMIC_INIT(0);
+
+static inline unsigned rds_ib_frag_sg_size(struct rds_ib_connection *ic,
+					   struct rds_page_frag *frag)
+{
+	if (frag->f_sg_composite_size)
+		return frag->f_sg_composite_size + sizeof(struct rds_header);
+	else if (rds_ib_prq_mode(ic))
+		return ic->i_frag_sz;
+	else if (rds_ib_srq_indulgent_allocation)
+		return RDS_MAX_FRAG_SIZE;
+	else
+		return RDS_COMPOSITE_SGE_FRAG_SIZE;
+}
 
 void rds_ib_recv_init_ring(struct rds_ib_connection *ic)
 {
@@ -96,6 +110,235 @@ void rds_ib_recv_init_ring(struct rds_ib_connection *ic)
 	}
 }
 
+static void rds_ib_recv_init_srq(struct rds_ib_srq *rds_srq)
+{
+	struct rds_ib_recv_work *recv;
+	u32 i, j;
+	/* One entry for RDS header */
+	u32 num_send_sge = DIV_ROUND_UP(RDS_MAX_FRAG_SIZE, PAGE_SIZE) + 1;
+
+	for (i = 0, recv = rds_srq->recvs; i < rds_srq->max_wr; i++, recv++) {
+		struct ib_sge *sge;
+
+		recv->r_ibinc = NULL;
+		recv->r_frag = NULL;
+
+		recv->r_wr.next = NULL;
+		recv->r_wr.wr_id = i;
+		recv->r_wr.sg_list = recv->r_sge;
+		recv->r_wr.num_sge = num_send_sge;
+
+		sge = recv->r_sge;
+		sge->addr = rds_srq->recv_hdrs_dma[i];
+		sge->length = sizeof(struct rds_header);
+		sge->lkey = rds_srq->rds_ibdev->mr->lkey;
+
+		for (j = 1; j < num_send_sge; j++) {
+			sge = recv->r_sge + j;
+			sge->addr = 0;
+			sge->length = PAGE_SIZE;
+			sge->lkey = rds_srq->rds_ibdev->mr->lkey;
+		}
+	}
+}
+
+int rds_ib_find_srq(struct rds_ib_device *rds_ibdev,
+		    struct rds_ib_connection *ic,
+		    int cpu)
+{
+	struct rds_ib_srq *rds_srq = NULL;
+	struct ib_srq_init_attr srq_init_attr;
+	struct cpu_cacheinfo *cache_p;
+	struct cpumask *llc_cpu_mask_p;
+	int error, srq_idx;
+	char *reason = NULL;
+
+	trace_rds_ib_find_srq(rds_ibdev->dev, rds_ibdev, ic->conn, ic,
+			      "finding SRQ", 0);
+
+	mutex_lock(&rds_ibdev->srqs_lock);
+
+	ic->rds_srq = NULL;
+	if (!rds_ib_srq_enabled) {
+		error = 0;
+		goto out;
+	}
+
+	if (rds_ib_per_llc_srq) {
+		list_for_each_entry(rds_srq, &rds_ibdev->srqs, list) {
+			if (cpumask_test_cpu(cpu, &rds_srq->llc_cpu_mask)) {
+				ic->rds_srq = rds_srq;
+				rds_srq = NULL;
+				error = 0;
+				goto out;
+			}
+		}
+	} else {
+		if (!list_empty(&rds_ibdev->srqs)) {
+			ic->rds_srq = list_first_entry(&rds_ibdev->srqs, struct rds_ib_srq, list);
+			error = 0;
+			goto out;
+		}
+	}
+
+	rds_srq = vzalloc_node(sizeof(struct rds_ib_srq), 
+			       rdsibdev_to_node(rds_ibdev));
+	if (!rds_srq) {
+		error = -ENOMEM;
+		reason = "could not allocate rds_srq";
+		goto out;
+	}
+
+	INIT_LIST_HEAD(&rds_srq->list);
+	INIT_DELAYED_WORK(&rds_srq->refill_work, rds_ib_srq_refill_worker);
+
+	if (rds_ib_per_llc_srq) {
+		cache_p = get_cpu_cacheinfo(cpu);
+		if (cache_p && cache_p->num_leaves > 0)
+			llc_cpu_mask_p = &cache_p->info_list[cache_p->num_leaves - 1].shared_cpu_map;
+		else
+			llc_cpu_mask_p = NULL;
+		
+		if (llc_cpu_mask_p) {
+			memcpy(&rds_srq->llc_cpu_mask, llc_cpu_mask_p, sizeof(struct cpumask));
+		} else {
+			pr_warn("RDS/IB: can't obtain CPU cacheinfo; turning rds_ib_per_llc_srq off\n");
+			rds_ib_per_llc_srq = false;
+		}
+	}
+
+	rds_srq->rds_ibdev = rds_ibdev;
+	rds_srq->max_wr = rds_ib_srq_max_wr ? : 1;
+
+	error = rds_ib_alloc_map_hdrs(rds_ibdev->dev,
+				      &rds_srq->recv_hdrs,
+				      &rds_srq->recv_hdrs_dma,
+				      &rds_srq->recv_hdrs_sg,
+				      &reason,
+				      rds_srq->max_wr,
+				      DIV_ROUND_UP(rds_srq->max_wr, RDS_HDRS_PER_PAGE),
+				      DMA_FROM_DEVICE);
+	if (error) {
+		reason = "rds_ib_alloc_map_hdrs for SRQ failed";
+		goto out;
+	}
+
+	error = rds_ib_alloc_cache(&rds_srq->cache_incs, false);
+	if (error) {
+		reason = "rds_ib_alloc_cache(rds_srq->cache_incs) failed";
+		goto out;
+	}
+
+	error = rds_ib_alloc_cache(&rds_srq->cache_frags, false);
+	if (error) {
+		reason = "rds_ib_alloc_cache(rds_srq->cache_frags) failed";
+		goto out;
+	}
+
+	memset(&srq_init_attr, 0, sizeof(srq_init_attr));
+	srq_init_attr.srq_type = IB_SRQT_BASIC;
+	srq_init_attr.attr.max_wr = rds_srq->max_wr;
+	srq_init_attr.attr.max_sge = rds_ibdev->max_sge;
+	rds_srq->srq = ib_create_srq(rds_ibdev->pd, &srq_init_attr);
+	if (IS_ERR(rds_srq->srq)) {
+		error = PTR_ERR(rds_srq->srq);
+		rds_srq->srq = NULL;
+		reason = "ib_create_srq failed";
+		goto out;
+	}
+
+	rds_srq->recvs = vzalloc_node(sizeof(struct rds_ib_recv_work) * rds_srq->max_wr,
+				      rdsibdev_to_node(rds_ibdev));
+	if (!rds_srq->recvs) {
+		error = -ENOMEM;
+		reason = "vzalloc_node for SRQ recvs failed";
+		goto out;
+	}
+
+	rds_ib_recv_init_srq(rds_srq);
+
+	for (srq_idx = 0; srq_idx < rds_srq->max_wr; srq_idx++) {
+		error = rds_ib_recv_refill_one(rds_ibdev, rds_srq, NULL,
+					       rds_srq->recvs + srq_idx,
+					       GFP_KERNEL);
+		if (error) {
+			reason = "rds_ib_recv_refill_one failed";
+			goto out;
+		}
+
+		error = ib_post_srq_recv(rds_srq->srq,
+					 &rds_srq->recvs[srq_idx].r_wr,
+					 NULL);
+		if (error) {
+			reason = "ib_post_srq_recv failed";
+			goto out;
+		}
+	}
+
+	rds_srq->recvs_drained_bitmap =
+		bitmap_zalloc_node(rds_srq->max_wr,
+				   GFP_KERNEL,
+				   rdsibdev_to_node(rds_ibdev));
+	if (!rds_srq->recvs_drained_bitmap) {
+		error = -ENOMEM;
+		reason = "bitmap_zalloc_node for SRQ drained_empty_bitmap failed";
+		goto out;
+	}
+
+	list_add_tail(&rds_srq->list, &rds_ibdev->srqs);
+
+	rds_ib_stats_inc(s_ib_srq_count);
+
+	ic->rds_srq = rds_srq;
+	rds_srq = NULL;
+	error = 0;
+
+out:
+	mutex_unlock(&rds_ibdev->srqs_lock);
+
+	if (rds_srq)
+		rds_ib_free_srq(rds_srq);
+
+	if (reason)
+		trace_rds_ib_find_srq_err(rds_ibdev->dev, rds_ibdev, ic->conn, ic,
+					  reason, error);
+
+	return error;
+}
+
+void rds_ib_free_srq(struct rds_ib_srq *rds_srq)
+{
+	int srq_idx;
+
+	if (!rds_srq)
+		return;
+
+	if (rds_srq->recvs_drained_bitmap)
+		bitmap_free(rds_srq->recvs_drained_bitmap);
+	if (rds_srq->recvs) {
+		for (srq_idx = 0; srq_idx < rds_srq->max_wr; srq_idx++)
+			rds_ib_recv_clear_one(rds_srq->rds_ibdev, NULL,
+					      rds_srq->recvs + srq_idx);
+		vfree(rds_srq->recvs);
+	}
+	if (rds_srq->srq)
+		ib_destroy_srq(rds_srq->srq);
+
+	rds_ib_free_frag_cache(&rds_srq->cache_frags, RDS_MAX_FRAG_SIZE);
+	rds_ib_free_cache(&rds_srq->cache_frags);
+
+	rds_ib_free_inc_cache(&rds_srq->cache_incs);
+	rds_ib_free_cache(&rds_srq->cache_incs);
+
+	rds_ib_free_unmap_hdrs(rds_srq->rds_ibdev->dev,
+			       &rds_srq->recv_hdrs,
+			       &rds_srq->recv_hdrs_dma,
+			       &rds_srq->recv_hdrs_sg,
+			       DIV_ROUND_UP(rds_srq->max_wr, RDS_HDRS_PER_PAGE),
+			       DMA_FROM_DEVICE);
+	vfree(rds_srq);
+}
+
 /* Detach and free frags */
 void rds_ib_recv_free_frag(struct rds_page_frag *frag, int nent)
 {
@@ -103,6 +346,10 @@ void rds_ib_recv_free_frag(struct rds_page_frag *frag, int nent)
 	int i;
 
 	list_del_init(&frag->f_item);
+
+	if (frag->f_sg_composite_size)
+		nent = 1;
+
 	for_each_sg(frag->f_sg, s, nent, i) {
 		rdsdebug("RDS/IB: frag %p page %p\n", frag, sg_page(s));
 		__free_pages(sg_page(s), get_order(s->length));
@@ -113,7 +360,7 @@ static bool rds_ib_recv_cache_put(int cpu,
 				  struct lfstack_el *new_item_first,
 				  struct lfstack_el *new_item_last,
 				  struct rds_ib_refill_cache *cache,
-				  int count);
+				  int count, int max_ready_count);
 static struct lfstack_el *rds_ib_recv_cache_get(int preferred_cpu,
 						struct rds_ib_refill_cache *cache);
 
@@ -121,17 +368,34 @@ static struct lfstack_el *rds_ib_recv_cache_get(int preferred_cpu,
 static void rds_ib_frag_free(struct rds_ib_connection *ic,
 			     struct rds_page_frag *frag)
 {
-	if (rds_ib_recv_cache_put(ic->i_preferred_recv_cpu,
-				  &frag->f_cache_entry,
-				  &frag->f_cache_entry,
-				  frag->rds_ibdev->i_cache_frags +
-				  ic->i_frag_cache_inx,
-				  1)) {
-		atomic_sub(ic->i_frag_sz / 1024, &ic->i_cache_allocs);
-		rds_ib_stats_add(s_ib_recv_added_to_cache, ic->i_frag_sz);
-		rds_ib_stats_add(s_ib_frag_pages_in_caches, ic->i_frag_pages);
+	struct rds_ib_refill_cache *frag_cache;
+	int max_ready_count, frag_size, frag_pages, preferred_cpu;
+
+	if (rds_ib_prq_mode(ic)) {
+		max_ready_count = -1;
+		frag_cache = frag->rds_ibdev->i_cache_frags + ic->i_frag_cache_inx;
+		frag_size = ic->i_frag_sz;
+		frag_pages = ic->i_frag_pages;
+		preferred_cpu = ic->i_preferred_recv_cpu;
 	} else {
-		rds_ib_free_one_frag(frag, ic->i_frag_sz);
+		max_ready_count = rds_ib_srq_max_wr * rds_ib_srq_max_cached_factor;
+		frag_cache = &frag->rds_srq->cache_frags;
+		frag_size = RDS_MAX_FRAG_SIZE;
+		frag_pages = DIV_ROUND_UP(RDS_MAX_FRAG_SIZE, PAGE_SIZE);
+		preferred_cpu = WORK_CPU_UNBOUND;
+	}
+
+	if (rds_ib_recv_cache_put(preferred_cpu,
+				  &frag->f_cache_entry,
+				  &frag->f_cache_entry,
+				  frag_cache,
+				  1, max_ready_count)) {
+		if (rds_ib_prq_mode(ic))
+			atomic_sub(ic->i_frag_sz / 1024, &ic->i_cache_allocs);
+		rds_ib_stats_add(s_ib_recv_added_to_cache, rds_ib_frag_sg_size(ic, frag));
+		rds_ib_stats_add(s_ib_frag_pages_in_caches, frag_pages);
+	} else {
+		rds_ib_free_one_frag(frag, frag_size);
 	}
 }
 
@@ -152,20 +416,36 @@ void rds_ib_inc_free(struct rds_incoming *inc)
 	struct rds_ib_incoming *ibinc;
 	struct rds_page_frag *frag;
 	struct rds_page_frag *pos;
-	struct rds_ib_connection *ic = inc->i_conn->c_transport_data;
-	int count = 0;
+	struct rds_ib_connection *ic = inc->i_conn ? inc->i_conn->c_transport_data : NULL;
+	int frag_size, frag_sg_size, frag_pages, frag_cache_inx, preferred_cpu;
+	int max_ready_count, count = 0;
 
 	struct rds_page_frag *first_frag  = NULL;
 	struct rds_page_frag *p_frag = NULL;
 
+	if (rds_ib_prq_mode(ic)) {
+		max_ready_count = -1;
+		frag_size = ic->i_frag_sz;
+		frag_pages = ic->i_frag_pages;
+		frag_cache_inx = ic->i_frag_cache_inx;
+		preferred_cpu = ic->i_preferred_recv_cpu;
+	} else {
+		max_ready_count = rds_ib_srq_max_wr * rds_ib_srq_max_cached_factor;
+		frag_size = RDS_MAX_FRAG_SIZE;
+		frag_pages = DIV_ROUND_UP(RDS_MAX_FRAG_SIZE, PAGE_SIZE);
+		frag_cache_inx = ilog2(frag_pages);
+		preferred_cpu = WORK_CPU_UNBOUND;
+	}
+
 	ibinc = container_of(inc, struct rds_ib_incoming, ii_inc);
 	/* Free attached frags */
 	list_for_each_entry_safe(frag, pos, &ibinc->ii_frags, f_item) {
-		if (sg_total_lens(frag->f_sg) != ic->i_frag_sz) {
+		frag_sg_size = rds_ib_frag_sg_size(ic, frag);
+		if (sg_total_lens(frag->f_sg) != frag_sg_size) {
 			rds_ib_recv_free_frag(frag, sg_total_lens(frag->f_sg) / PAGE_SIZE);
 			kmem_cache_free(rds_ib_frag_slab, frag);
 			rds_ib_stats_dec(s_ib_rx_total_frags);
-			atomic_sub(ic->i_frag_pages, &rds_ib_allocation);
+			atomic_sub(frag_pages, &rds_ib_allocation);
 			continue;
 		} else {
 			list_del_init(&frag->f_item);
@@ -178,27 +458,28 @@ void rds_ib_inc_free(struct rds_incoming *inc)
 		if (p_frag)
 			lfstack_link(&p_frag->f_cache_entry, &frag->f_cache_entry);
 
-		atomic_sub(ic->i_frag_sz / 1024, &ic->i_cache_allocs);
-		rds_ib_stats_add(s_ib_recv_added_to_cache, ic->i_frag_sz);
-		rds_ib_stats_add(s_ib_frag_pages_in_caches, ic->i_frag_pages);
+		if (rds_ib_prq_mode(ic))
+			atomic_sub(ic->i_frag_sz / 1024, &ic->i_cache_allocs);
+		rds_ib_stats_add(s_ib_recv_added_to_cache, frag_sg_size);
+		rds_ib_stats_add(s_ib_frag_pages_in_caches, frag_pages);
 
 		p_frag = frag;
 	}
 	rdsdebug("first_frag %p frag %p p_frag %p count %d inc %p\n", first_frag, p_frag, frag, count, inc);
 	if (first_frag)
-		if (!rds_ib_recv_cache_put(ic->i_preferred_recv_cpu,
-				      &first_frag->f_cache_entry,
-				      &p_frag->f_cache_entry,
-				      first_frag->rds_ibdev->i_cache_frags +
-				      ic->i_frag_cache_inx,
-					   count)) {
+		if (!rds_ib_recv_cache_put(preferred_cpu,
+					   &first_frag->f_cache_entry,
+					   &p_frag->f_cache_entry,
+					   first_frag->rds_srq ? &first_frag->rds_srq->cache_frags :
+					   first_frag->rds_ibdev->i_cache_frags + frag_cache_inx,
+					   count, max_ready_count)) {
 			struct lfstack_el *el = &first_frag->f_cache_entry;
 
 			while (el) {
 				frag = container_of(el, struct rds_page_frag, f_cache_entry);
 				el = lfstack_next(el);
-				rds_ib_free_one_frag(frag, ic->i_frag_sz);
-				rds_ib_stats_sub(s_ib_frag_pages_in_caches, ic->i_frag_pages);
+				rds_ib_free_one_frag(frag, frag_size);
+				rds_ib_stats_sub(s_ib_frag_pages_in_caches, frag_pages);
 			}
 		}
 
@@ -206,23 +487,29 @@ void rds_ib_inc_free(struct rds_incoming *inc)
 
 	rdsdebug("freeing ibinc %p inc %p\n", ibinc, inc);
 
-	if (!rds_ib_recv_cache_put(ic->i_preferred_recv_cpu,
+	if (!rds_ib_recv_cache_put(preferred_cpu,
 				   &ibinc->ii_cache_entry,
 				   &ibinc->ii_cache_entry,
+				   ibinc->rds_srq ? &ibinc->rds_srq->cache_incs :
 				   &ibinc->rds_ibdev->i_cache_incs,
-				   1))
+				   1, max_ready_count))
 		rds_ib_free_one_inc(ibinc);
 }
 
-static void rds_ib_recv_clear_one(struct rds_ib_connection *ic,
-				  struct rds_ib_recv_work *recv)
+void rds_ib_recv_clear_one(struct rds_ib_device *rds_ibdev,
+			   struct rds_ib_connection *ic,
+			   struct rds_ib_recv_work *recv)
 {
 	if (recv->r_ibinc) {
 		rds_inc_put(&recv->r_ibinc->ii_inc);
 		recv->r_ibinc = NULL;
 	}
 	if (recv->r_frag) {
-		ib_dma_unmap_sg(ic->i_cm_id->device, recv->r_frag->f_sg, ic->i_frag_pages,
+		ib_dma_unmap_sg(rds_ibdev->dev,
+				recv->r_frag->f_sg,
+				recv->r_frag->f_sg_composite_size ? 1 :
+				ic ? ic->i_frag_pages :
+				DIV_ROUND_UP(RDS_MAX_FRAG_SIZE, PAGE_SIZE),
 				DMA_FROM_DEVICE);
 		rds_ib_frag_free(ic, recv->r_frag);
 		recv->r_frag = NULL;
@@ -234,98 +521,151 @@ void rds_ib_recv_clear_ring(struct rds_ib_connection *ic)
 	u32 i;
 
 	for (i = 0; i < ic->i_recv_ring.w_nr; i++)
-		rds_ib_recv_clear_one(ic, &ic->i_recvs[i]);
+		rds_ib_recv_clear_one(ic->rds_ibdev, ic, &ic->i_recvs[i]);
 }
 
-static struct rds_ib_incoming *rds_ib_refill_one_inc(struct rds_ib_connection *ic,
+static struct rds_ib_incoming *rds_ib_refill_one_inc(struct rds_ib_device *rds_ibdev,
+						     struct rds_ib_srq *rds_srq,
+						     struct rds_ib_connection *ic,
 						     gfp_t slab_mask)
 {
 	struct rds_ib_incoming *ibinc;
 	struct lfstack_el *cache_item;
 
-	cache_item = rds_ib_recv_cache_get(ic->i_preferred_recv_cpu, &ic->rds_ibdev->i_cache_incs);
+	cache_item = rds_ib_recv_cache_get(ic ? ic->i_preferred_recv_cpu : WORK_CPU_UNBOUND,
+					   rds_srq ? &rds_srq->cache_incs :
+					   &rds_ibdev->i_cache_incs);
 	if (cache_item) {
 		ibinc = container_of(cache_item, struct rds_ib_incoming, ii_cache_entry);
 	} else {
-		ibinc = kmem_cache_alloc_node(rds_ib_incoming_slab, slab_mask, rdsibdev_to_node(ic->rds_ibdev));
+		ibinc = kmem_cache_alloc_node(rds_ib_incoming_slab, slab_mask, rdsibdev_to_node(rds_ibdev));
 		if (!ibinc)
 			return NULL;
 		rds_ib_stats_inc(s_ib_rx_total_incs);
 	}
 	INIT_LIST_HEAD(&ibinc->ii_frags);
-	rds_inc_init(&ibinc->ii_inc, ic->conn, &ic->conn->c_faddr);
-	ibinc->rds_ibdev = ic->rds_ibdev;
+	if (rds_ib_prq_mode(ic))
+		rds_inc_init(&ibinc->ii_inc, ic->conn, &rds_ib_transport, &ic->conn->c_faddr);
+	else
+		rds_inc_init(&ibinc->ii_inc, NULL, &rds_ib_transport, &in6addr_any);
+	ibinc->rds_ibdev = rds_ibdev;
+	ibinc->rds_srq = rds_srq;
+
 	return ibinc;
 }
 
-static struct rds_page_frag *rds_ib_refill_one_frag(struct rds_ib_connection *ic,
+static struct rds_page_frag *rds_ib_refill_one_frag(struct rds_ib_device *rds_ibdev,
+						    struct rds_ib_srq *rds_srq,
+						    struct rds_ib_connection *ic,
 						    gfp_t slab_mask, gfp_t page_mask)
 {
 	struct rds_page_frag *frag;
 	struct lfstack_el *cache_item;
 	struct scatterlist *sg;
 	struct scatterlist *s;
+	struct page *one_sge_page;
+	struct rds_ib_refill_cache *frag_cache;
+	int frag_size, frag_pages;
 	int ret;
 	int i;
 	int j;
 
-	atomic_add(ic->i_frag_sz / 1024, &ic->i_cache_allocs);
+	if (rds_ib_prq_mode(ic)) {
+		frag_cache = rds_ibdev->i_cache_frags + ic->i_frag_cache_inx;
+		frag_size = ic->i_frag_sz;
+		frag_pages = ic->i_frag_pages;
+	} else {
+		frag_cache = &rds_srq->cache_frags;
+		frag_size = rds_ib_srq_indulgent_allocation ? RDS_MAX_FRAG_SIZE : RDS_COMPOSITE_SGE_FRAG_SIZE;
+		frag_pages = DIV_ROUND_UP(frag_size, PAGE_SIZE);
+	}
 
-	cache_item = rds_ib_recv_cache_get(ic->i_preferred_recv_cpu,
-					   ic->rds_ibdev->i_cache_frags + ic->i_frag_cache_inx);
+	if (rds_ib_prq_mode(ic))
+		atomic_add(ic->i_frag_sz / 1024, &ic->i_cache_allocs);
+
+	cache_item = rds_ib_recv_cache_get(ic ? ic->i_preferred_recv_cpu : WORK_CPU_UNBOUND,
+					   frag_cache);
 	if (cache_item) {
 		frag = container_of(cache_item, struct rds_page_frag, f_cache_entry);
-		rds_ib_stats_add(s_ib_recv_removed_from_cache, ic->i_frag_sz);
-		rds_ib_stats_sub(s_ib_frag_pages_in_caches, ic->i_frag_pages);
+		rds_ib_stats_add(s_ib_recv_removed_from_cache, frag_size);
+		rds_ib_stats_sub(s_ib_frag_pages_in_caches, frag_pages);
 	} else {
-		if (unlikely(atomic_add_return(ic->i_frag_pages,
+		if (unlikely(atomic_add_return(frag_pages,
 					       &rds_ib_allocation) >=
 		    rds_ib_sysctl_max_recv_allocation)) {
 			printk_once(KERN_NOTICE "RDS/IB: WARNING - recv memory exceeded max_recv_allocation %d\n",
 				    atomic_read(&rds_ib_allocation));
-			atomic_sub(ic->i_frag_pages, &rds_ib_allocation);
+			atomic_sub(frag_pages, &rds_ib_allocation);
 			rds_ib_stats_inc(s_ib_rx_alloc_limit);
 			return NULL;
 		}
 
-		frag = kmem_cache_alloc_node(rds_ib_frag_slab, slab_mask, rdsibdev_to_node(ic->rds_ibdev));
+		frag = kmem_cache_alloc_node(rds_ib_frag_slab, slab_mask, rdsibdev_to_node(rds_ibdev));
 		if (!frag) {
-			atomic_sub(ic->i_frag_pages, &rds_ib_allocation);
+			atomic_sub(frag_pages, &rds_ib_allocation);
 			return NULL;
 		}
 
-		sg_init_table(frag->f_sg, ic->i_frag_pages);
-		for_each_sg(frag->f_sg, sg, ic->i_frag_pages, i) {
-			ret = rds_page_remainder_alloc(sg, PAGE_SIZE, page_mask,
-						       rdsibdev_to_node(ic->rds_ibdev));
-			if (ret) {
-				for_each_sg(frag->f_sg, s, ic->i_frag_pages, j)
-					/* Its the ith fragment we couldn't allocate */
-					if (j < i)
-						__free_pages(sg_page(s), get_order(s->length));
-				kmem_cache_free(rds_ib_frag_slab, frag);
-				atomic_sub(ic->i_frag_pages, &rds_ib_allocation);
-				return NULL;
+		if (!rds_ib_prq_mode(ic) &&
+		    (frag_size == RDS_COMPOSITE_SGE_FRAG_SIZE ||
+		     rds_ib_srq_indulgent_allocation)) {
+			one_sge_page = alloc_pages_node(rdsibdev_to_node(rds_ibdev),
+							page_mask | __GFP_HIGHMEM,
+							get_order(frag_size + sizeof(struct rds_header)));
+			if (one_sge_page) {
+				frag->f_sg_composite_size = frag_size;
+				sg_init_table(frag->f_sg, 1);
+				sg_set_page(frag->f_sg, one_sge_page,
+					    frag_size + sizeof(struct rds_header), 0);
+				rds_ib_stats_inc(s_ib_frag_alloc_composite);
+				if (!is_power_of_2(frag_size + sizeof(struct rds_header)))
+					rds_ib_stats_inc(s_ib_frag_alloc_indulgent);
 			}
+		} else
+			one_sge_page = NULL;
+
+		if (!one_sge_page) {
+			frag->f_sg_composite_size = 0;
+			sg_init_table(frag->f_sg, frag_pages);
+
+			for_each_sg(frag->f_sg, sg, frag_pages, i) {
+				ret = rds_page_remainder_alloc(sg,
+							       min(frag_size - i * PAGE_SIZE, PAGE_SIZE),
+							       page_mask, rdsibdev_to_node(rds_ibdev));
+				if (ret) {
+					for_each_sg(frag->f_sg, s, frag_pages, j) {
+						/* Its the ith fragment we couldn't allocate */
+						if (j < i)
+							__free_pages(sg_page(s), get_order(s->length));
+					}
+					kmem_cache_free(rds_ib_frag_slab, frag);
+					atomic_sub(frag_pages, &rds_ib_allocation);
+					return NULL;
+				}
+			}
+			rds_ib_stats_inc(s_ib_frag_alloc_conservative);
 		}
+
 		rds_ib_stats_inc(s_ib_rx_total_frags);
-		rds_ib_stats_add(s_ib_frag_pages_allocated, ic->i_frag_pages);
+		rds_ib_stats_add(s_ib_frag_pages_allocated, frag_pages);
 	}
 
 	INIT_LIST_HEAD(&frag->f_item);
-	frag->rds_ibdev = ic->rds_ibdev;
+	frag->rds_ibdev = rds_ibdev;
+	frag->rds_srq = rds_srq;
 
 	return frag;
 }
 
-static int rds_ib_recv_refill_one(struct rds_connection *conn,
-				  struct rds_ib_recv_work *recv, gfp_t gfp)
+int rds_ib_recv_refill_one(struct rds_ib_device *rds_ibdev,
+			   struct rds_ib_srq *rds_srq,
+			   struct rds_ib_connection *ic,
+			   struct rds_ib_recv_work *recv,
+			   gfp_t gfp)
 {
-	struct rds_ib_connection *ic = conn->c_transport_data;
 	struct scatterlist *sg;
 	struct ib_sge *sge;
-	int i;
-	int ret = -ENOMEM;
+	int sg_count, ret, i;
 	gfp_t slab_mask = GFP_NOWAIT | __GFP_NOWARN;
 	gfp_t page_mask = GFP_NOWAIT | __GFP_NOWARN;
 
@@ -339,176 +679,68 @@ static int rds_ib_recv_refill_one(struct rds_connection *conn,
 	 * recvs that were continuations will still have this allocated.
 	 */
 	if (!recv->r_ibinc) {
-		recv->r_ibinc = rds_ib_refill_one_inc(ic, slab_mask);
+		recv->r_ibinc = rds_ib_refill_one_inc(rds_ibdev, rds_srq, ic, slab_mask);
 		if (!recv->r_ibinc)
-			goto out;
+			return -ENOMEM;
 	}
 
-	WARN_ON_ONCE(recv->r_frag); /* leak! */
-	recv->r_frag = rds_ib_refill_one_frag(ic, slab_mask, page_mask);
+	if (recv->r_frag)
+		return 0;
+
+	recv->r_frag = rds_ib_refill_one_frag(rds_ibdev, rds_srq, ic, slab_mask, page_mask);
 	if (!recv->r_frag)
-		goto out;
+		return -ENOMEM;
 
-	ret = ib_dma_map_sg(ic->i_cm_id->device, recv->r_frag->f_sg,
-			    ic->i_frag_pages, DMA_FROM_DEVICE);
-
-	sge = recv->r_sge;
-	sge->addr = ic->i_recv_hdrs_dma[recv - ic->i_recvs];
-	sge->length = sizeof(struct rds_header);
-
-	for_each_sg(recv->r_frag->f_sg, sg, ic->i_frag_pages, i) {
-		sge = recv->r_sge + i + 1;
+	if (recv->r_frag->f_sg_composite_size) {
+		/* single SGE for everything */
+		sg = recv->r_frag->f_sg;
+		ret = ib_dma_map_sg(rds_ibdev->dev,
+				    sg, 1,
+				    DMA_FROM_DEVICE);
+		if (ret <= 0) {
+			pr_warn_ratelimited("RDS/IB: ib_dma_map_sg(1) returned %d\n",
+					    ret);
+			rds_ib_frag_free(ic, recv->r_frag);
+			recv->r_frag = NULL;
+			return ret < 0 ? ret : -EINVAL;
+		}
+		recv->r_wr.num_sge = 1;
+		sge = recv->r_sge;
 		sge->addr = sg_dma_address(sg);
 		sge->length = sg_dma_len(sg);
-	}
+	} else {
+		sg_count = ic ? ic->i_frag_pages : DIV_ROUND_UP(RDS_MAX_FRAG_SIZE, PAGE_SIZE);
 
-	ret = 0;
-out:
-	return ret;
-}
+		ret = ib_dma_map_sg(rds_ibdev->dev,
+				    recv->r_frag->f_sg, sg_count,
+				    DMA_FROM_DEVICE);
+		if (ret <= 0) {
+			pr_warn_ratelimited("RDS/IB: ib_dma_map_sg(sg_count=%d) returned %d\n",
+					    sg_count, ret);
+			rds_ib_frag_free(ic, recv->r_frag);
+			recv->r_frag = NULL;
+			return ret < 0 ? ret : -EINVAL;
+		}
 
-static void rds_ib_srq_clear_one(struct rds_ib_srq *srq,
-				struct rds_ib_recv_work *recv)
-{
-	if (recv->r_ibinc) {
-		if (recv->r_ic)
-			rds_inc_put(&recv->r_ibinc->ii_inc);
+		sg_count = ret;
+
+		recv->r_wr.num_sge = sg_count + 1;
+		sge = recv->r_sge;
+		if (rds_ib_prq_mode(ic))
+			sge->addr = ic->i_recv_hdrs_dma[recv - ic->i_recvs];
 		else
-			kmem_cache_free(rds_ib_incoming_slab, recv->r_ibinc);
-		recv->r_ibinc = NULL;
-	}
-	if (recv->r_frag) {
-		ib_dma_unmap_sg(srq->rds_ibdev->dev, recv->r_frag->f_sg,
-				NUM_RDS_RECV_SG, DMA_FROM_DEVICE);
-		if (recv->r_ic)
-			rds_ib_frag_free(recv->r_ic, recv->r_frag);
-		else
-			kmem_cache_free(rds_ib_frag_slab, recv->r_frag);
-		recv->r_frag = NULL;
-		recv->r_posted = 0;
-	}
-}
+			sge->addr = rds_srq->recv_hdrs_dma[recv - rds_srq->recvs];
+		sge->length = sizeof(struct rds_header);
 
-static int rds_ib_srq_refill_one(struct rds_ib_srq *srq,
-				 struct rds_ib_connection *ic,
-				 struct rds_ib_recv_work *recv)
-{
-	struct scatterlist *sg;
-	struct ib_sge *sge;
-	int i;
-	int ret = -ENOMEM;
-	gfp_t slab_mask = GFP_NOWAIT;
-	gfp_t page_mask = GFP_NOWAIT;
-
-
-	/*
-	* ibinc was taken from recv if recv contained the start of a message.
-	* recvs that were continuations will still have this allocated.
-	*/
-
-	if (!recv->r_ibinc) {
-		recv->r_ibinc = rds_ib_refill_one_inc(ic, slab_mask);
-		if (!recv->r_ibinc)
-			goto out;
-	}
-
-	WARN_ON_ONCE(recv->r_frag); /* leak! */
-	recv->r_frag = rds_ib_refill_one_frag(ic, slab_mask, page_mask);
-	if (!recv->r_frag)
-		goto out;
-
-	ret = ib_dma_map_sg(srq->rds_ibdev->dev, recv->r_frag->f_sg,
-			    ic->i_frag_pages, DMA_FROM_DEVICE);
-
-	sge = recv->r_sge;
-
-	sge->addr = srq->s_recv_hdrs_dma +
-		(recv - srq->s_recvs) *
-		sizeof(struct rds_header);
-
-	sge->length = sizeof(struct rds_header);
-
-	for_each_sg(recv->r_frag->f_sg, sg, ic->i_frag_pages, i) {
-		sge = recv->r_sge + i + 1;
-		sge->addr = sg_dma_address(sg);
-		sge->length = sg_dma_len(sg);
-	}
-
-	ret = 0;
-out:
-	return ret;
-}
-
-static int rds_ib_srq_prefill_one(struct rds_ib_device *rds_ibdev,
-				struct rds_ib_recv_work *recv, int prefill)
-{
-	int num_sge = NUM_RDS_RECV_SG;
-	struct scatterlist *sg;
-	struct scatterlist *s;
-	struct ib_sge *sge;
-	int i;
-	int j;
-	int ret = -ENOMEM;
-	gfp_t slab_mask = GFP_NOWAIT;
-	gfp_t page_mask = GFP_NOWAIT;
-
-	if (prefill) {
-		slab_mask = GFP_KERNEL;
-		page_mask = GFP_HIGHUSER;
-	}
-
-	if (!recv->r_ibinc) {
-		recv->r_ibinc = kmem_cache_alloc_node(rds_ib_incoming_slab, slab_mask, rdsibdev_to_node(rds_ibdev));
-		if (!recv->r_ibinc)
-			goto out;
-		rds_ib_stats_inc(s_ib_rx_total_incs);
-		INIT_LIST_HEAD(&recv->r_ibinc->ii_frags);
-	}
-
-	WARN_ON_ONCE(recv->r_frag); /* leak! */
-	recv->r_frag = kmem_cache_alloc_node(rds_ib_frag_slab, slab_mask, rdsibdev_to_node(rds_ibdev));
-	if (!recv->r_frag)
-		goto out;
-	sg_init_table(recv->r_frag->f_sg, num_sge);
-	for_each_sg(recv->r_frag->f_sg, sg, num_sge, i) {
-		ret = rds_page_remainder_alloc(sg, PAGE_SIZE, page_mask,
-					       rdsibdev_to_node(rds_ibdev));
-		if (ret) {
-			for_each_sg(recv->r_frag->f_sg, s, num_sge, j)
-				/* Its the ith fragment we couldn't allocate */
-				if (j < i)
-					__free_pages(sg_page(s), get_order(s->length));
-			kmem_cache_free(rds_ib_frag_slab, recv->r_frag);
-			goto out;
+		for_each_sg(recv->r_frag->f_sg, sg, sg_count, i) {
+			sge = recv->r_sge + i + 1;
+			sge->addr = sg_dma_address(sg);
+			sge->length = sg_dma_len(sg);
 		}
 	}
 
-	rds_ib_stats_inc(s_ib_rx_total_frags);
-	INIT_LIST_HEAD(&recv->r_frag->f_item);
-
-	ret = ib_dma_map_sg(rds_ibdev->dev, recv->r_frag->f_sg,
-			    num_sge, DMA_FROM_DEVICE);
-
-	sge = &recv->r_sge[0];
-	sge->addr = rds_ibdev->srq->s_recv_hdrs_dma +
-			(recv - rds_ibdev->srq->s_recvs) *
-			sizeof(struct rds_header);
-	sge->length = sizeof(struct rds_header);
-	sge->lkey = rds_ibdev->mr->lkey;
-
-	for_each_sg(recv->r_frag->f_sg, sg, num_sge, i) {
-		sge = recv->r_sge + i + 1;
-		sge->addr = sg_dma_address(sg);
-		sge->length = sg_dma_len(sg);
-		sge->lkey = rds_ibdev->mr->lkey;
-	}
-
-	ret = 0;
-out:
-	return ret;
+	return 0;
 }
-
-
 
 static void release_refill(struct rds_connection *conn)
 {
@@ -540,36 +772,21 @@ void __rds_ib_recv_refill(struct rds_connection *conn, int prefill, gfp_t gfp)
 	bool deduct_one_credit = prefill && !ic->i_active_side;
 	struct rds_ib_recv_work *recv;
 	const struct ib_recv_wr *failed_wr;
-	unsigned int posted = 0;
-	struct scatterlist *sg = NULL;
 	unsigned int flowctl_credits = 0;
 	/* For the time being, 16 seems to be a good starting number to
 	 * perform flow control update.
 	 */
 	unsigned int flow_cntl_log2_cnt = 16;
 	int ret = 0;
-	int i = 0;
-	int can_wait = !!(gfp & __GFP_DIRECT_RECLAIM);
 	int must_wake = 0;
 	int ring_low = 0;
-	int ring_empty = 0;
 	u32 pos;
-
-	ring_low = rds_ib_ring_low(&ic->i_recv_ring);
-	ring_empty = rds_ib_ring_empty(&ic->i_recv_ring);
 
 	/* If we ever end up with a really empty receive ring, we're
 	 * in deep trouble, as the sender will definitely see RNR
 	 * timeouts. */
-	if (ring_empty)
+	if (rds_ib_ring_empty(&ic->i_recv_ring))
 		rds_ib_stats_inc(s_ib_rx_ring_empty);
-
-	/*
-	 * if we're called from the tasklet, can_wait will be zero.  We only
-	 * want to refill if we're getting low in this case
-	 */
-	if (!ring_low && !can_wait)
-		goto release_out;
 
 	while ((prefill || rds_conn_up(conn))
 			&& rds_ib_ring_alloc(&ic->i_recv_ring, 1, &pos)) {
@@ -580,7 +797,7 @@ void __rds_ib_recv_refill(struct rds_connection *conn, int prefill, gfp_t gfp)
 		}
 
 		recv = &ic->i_recvs[pos];
-		ret = rds_ib_recv_refill_one(conn, recv, gfp);
+		ret = rds_ib_recv_refill_one(ic->rds_ibdev, NULL, ic, recv, gfp);
 		if (ret) {
 			static unsigned long warn_time;
 			/* warn max once per day. This should be enough to
@@ -594,12 +811,6 @@ void __rds_ib_recv_refill(struct rds_connection *conn, int prefill, gfp_t gfp)
 			break;
 		}
 
-		if (recv->r_frag)
-			for_each_sg(recv->r_frag->f_sg, sg, ic->i_frag_pages, i)
-				rdsdebug("recv %p ibinc %p page %p addr %lu\n", recv,
-					recv->r_ibinc, sg_page(sg),
-					(long) sg_dma_address(sg));
-
 		/* XXX when can this fail? */
 		ret = ib_post_recv(ic->i_cm_id->qp, &recv->r_wr, &failed_wr);
 		if (ret) {
@@ -609,7 +820,6 @@ void __rds_ib_recv_refill(struct rds_connection *conn, int prefill, gfp_t gfp)
 
 		rds_ib_stats_add(s_ib_frag_pages_in_ib_recv_queue, ic->i_frag_pages);
 
-		posted++;
 		if (ic->i_flowctl) {
 			flowctl_credits++;
 			/* Decide whether to send an update to the peer now.
@@ -640,16 +850,10 @@ void __rds_ib_recv_refill(struct rds_connection *conn, int prefill, gfp_t gfp)
 				flowctl_credits = 0;
 			}
 		}
-
-		if ((posted > 128 && need_resched()) || posted > 8192) {
-			must_wake = 1;
-			break;
-		}
 	}
 
-	/* read ring_low and ring_empty before we drop our lock */
+	/* read ring_low before we drop our lock */
 	ring_low = rds_ib_ring_low(&ic->i_recv_ring);
-	ring_empty = rds_ib_ring_empty(&ic->i_recv_ring);
 
 	/* We're doing flow control - update the window. */
 	if (flowctl_credits) {
@@ -662,25 +866,45 @@ void __rds_ib_recv_refill(struct rds_connection *conn, int prefill, gfp_t gfp)
 	if (ret)
 		rds_ib_ring_unalloc(&ic->i_recv_ring, 1);
 
-release_out:
 	release_refill(conn);
 
-	/* if we're called from the softirq handler, we'll be GFP_NOWAIT.
-	 * in this case the ring being low is going to lead to more interrupts
-	 * and we can safely let the softirq code take care of it unless the
-	 * ring is completely empty.
-	 *
-	 * if we're called from krdsd, we'll be GFP_KERNEL.  In this case
-	 * we might have raced with the softirq code while we had the refill
-	 * lock held.  Use rds_ib_ring_low() instead of ring_empty to decide
-	 * if we should requeue.
-	 */
-	if (rds_conn_up(conn) &&
-	   (must_wake || (can_wait && ring_low) ||
-	    rds_ib_ring_empty(&ic->i_recv_ring)))
-		rds_cond_queue_recv_work(conn->c_path + 0, 1);
-	if (can_wait)
-		cond_resched();
+	if (rds_conn_up(conn) && (must_wake || ring_low))
+		rds_cond_queue_recv_work(conn->c_path, 0);
+}
+
+void rds_ib_srq_refill_worker(struct work_struct *work)
+{
+        struct rds_ib_srq *rds_srq = container_of(work,
+						  struct rds_ib_srq,
+						  refill_work.work);
+	unsigned srq_idx;
+	int err;
+
+	while ((srq_idx = find_first_bit(rds_srq->recvs_drained_bitmap,
+					 rds_srq->max_wr)) < rds_srq->max_wr) {
+		err = rds_ib_recv_refill_one(rds_srq->rds_ibdev, rds_srq, NULL,
+					     rds_srq->recvs + srq_idx,
+					     GFP_KERNEL);
+		if (!err) {
+			err = ib_post_srq_recv(rds_srq->srq,
+					       &rds_srq->recvs[srq_idx].r_wr,
+					       NULL);
+			if (err)
+				pr_warn_ratelimited("RDS/IB: ib_post_srq_recv failed with err=%d\n",
+						    err);
+		} else
+			pr_warn_ratelimited("RDS/IB: rds_ib_recv_refill_one failed with err=%d\n",
+					    err);
+
+		if (err) {
+			rds_ib_stats_inc(s_ib_srq_refill_worker_failures);
+			if (atomic_read(&rds_srq->rds_ibdev->rid_refcount) > 0)
+				queue_delayed_work(rds_aux_wq, &rds_srq->refill_work, 1);
+			break;
+		}
+
+		clear_bit(srq_idx, rds_srq->recvs_drained_bitmap);
+	}
 }
 
 /*
@@ -695,13 +919,13 @@ static bool rds_ib_recv_cache_put(int cpu,
 				  struct lfstack_el *new_item_first,
 				  struct lfstack_el *new_item_last,
 				  struct rds_ib_refill_cache *cache,
-				  int count)
+				  int count, int max_ready_count)
 {
 	struct rds_ib_cache_head *head;
-	if (!test_bit(RDS_IB_CACHE_INITIALIZED, &cache->initialized) || !cache->percpu) {
+	if (!test_bit(RDS_IB_CACHE_INITIALIZED, &cache->initialized)) {
 		return false;
 	}
-	if (cpu != WORK_CPU_UNBOUND) {
+	if (cpu != WORK_CPU_UNBOUND && cache->percpu) {
 		head = per_cpu_ptr(cache->percpu, cpu);
 
 		if (atomic_read(&head->count)  < rds_ib_cache_max_percpu) {
@@ -713,8 +937,13 @@ static bool rds_ib_recv_cache_put(int cpu,
 		}
 	}
 
+	if (max_ready_count >= 0 &&
+	    atomic_read(&cache->count) + count > max_ready_count)
+		return false;
+
 	atomic_add(count, &cache->count);
 	lfstack_push_many(&cache->ready, new_item_first, new_item_last);
+
 	return true;
 }
 
@@ -725,9 +954,10 @@ static struct lfstack_el *rds_ib_recv_cache_get(int preferred_cpu,
 	struct lfstack_el *item;
 	union lfstack *stack;
 
-	if (!test_bit(RDS_IB_CACHE_INITIALIZED, &cache->initialized) || !cache->percpu)
+	if (!test_bit(RDS_IB_CACHE_INITIALIZED, &cache->initialized))
 		return NULL;
-	if (preferred_cpu == WORK_CPU_UNBOUND)
+
+	if (preferred_cpu == WORK_CPU_UNBOUND || !cache->percpu)
 		goto no_preferred_cpu;
 
 	head = per_cpu_ptr(cache->percpu, preferred_cpu);
@@ -761,7 +991,7 @@ int rds_ib_inc_copy_to_user(struct rds_sock *rs, struct rds_incoming *inc,
 	struct rds_page_frag *frag;
 	struct scatterlist *sg;
 	unsigned long to_copy;
-	unsigned long frag_off = 0;
+	unsigned long frag_off;
 	__wsum sum = 0;
 	int copied = 0;
 	int ret;
@@ -769,21 +999,27 @@ int rds_ib_inc_copy_to_user(struct rds_sock *rs, struct rds_incoming *inc,
 
 	ibinc = container_of(inc, struct rds_ib_incoming, ii_inc);
 	frag = list_entry(ibinc->ii_frags.next, struct rds_page_frag, f_item);
+	frag_off = frag->f_sg_composite_size ? sizeof(struct rds_header) : 0;
 	len = be32_to_cpu(inc->i_hdr.h_len);
 	sg = frag->f_sg;
 
 	while (iov_iter_count(to) && copied < len) {
 		to_copy = min_t(unsigned long, iov_iter_count(to),
 				sg->length - frag_off);
+		to_copy = min_t(unsigned long, to_copy, PAGE_SIZE - (sg->offset + frag_off) % PAGE_SIZE);
+		to_copy = min_t(unsigned long, to_copy, ic->i_frag_sz - copied % ic->i_frag_sz);
 		to_copy = min_t(unsigned long, to_copy, len - copied);
 
 		/* XXX needs + offset for multiple recvs per page */
 		if (likely(!inc->i_payload_csum.csum_enabled)) {
 			/* no checksum */
-			ret = copy_page_to_iter(sg_page(sg), sg->offset + frag_off, to_copy, to);
+			ret = copy_page_to_iter(sg_page(sg) + (sg->offset + frag_off) / PAGE_SIZE,
+						(sg->offset + frag_off) % PAGE_SIZE,
+						to_copy, to);
 		} else {
 			/* calculate full packet wsum checksum */
-			ret = rds_csum_and_copy_page_to_iter(sg_page(sg), sg->offset + frag_off,
+			ret = rds_csum_and_copy_page_to_iter(sg_page(sg) + (sg->offset + frag_off) / PAGE_SIZE,
+							     (sg->offset + frag_off) % PAGE_SIZE,
 							     to_copy, &sum, to);
 		}
 
@@ -803,13 +1039,13 @@ int rds_ib_inc_copy_to_user(struct rds_sock *rs, struct rds_incoming *inc,
 		if (copied % ic->i_frag_sz == 0) {
 			frag = list_entry(frag->f_item.next,
 					  struct rds_page_frag, f_item);
-			frag_off = 0;
+			frag_off = frag->f_sg_composite_size ? sizeof(struct rds_header) : 0;
 			sg = frag->f_sg;
 		}
 		if ((sg == NULL) && (copied < len)) {
 			frag = list_entry(frag->f_item.next,
 					  struct rds_page_frag, f_item);
-			frag_off = 0;
+			frag_off = frag->f_sg_composite_size ? sizeof(struct rds_header) : 0;
 			sg = frag->f_sg;
 		}
 
@@ -1043,6 +1279,7 @@ static void rds_ib_cong_recv(struct rds_connection *conn,
 	unsigned int map_page;
 	struct rds_page_frag *frag;
 	struct scatterlist *sg;
+	unsigned long frag_hdr_sz;
 	unsigned long frag_off;
 	unsigned long to_copy;
 	unsigned long copied;
@@ -1069,7 +1306,8 @@ static void rds_ib_cong_recv(struct rds_connection *conn,
 	map_off = 0;
 
 	frag = list_entry(ibinc->ii_frags.next, struct rds_page_frag, f_item);
-	frag_off = 0;
+	frag_hdr_sz = frag->f_sg_composite_size ? sizeof(struct rds_header) : 0;
+	frag_off = frag_hdr_sz;
 
 	copied = 0;
 	sg = frag->f_sg;
@@ -1102,10 +1340,11 @@ static void rds_ib_cong_recv(struct rds_connection *conn,
 		}
 
 		frag_off += to_copy;
-		if (frag_off == ic->i_frag_sz) {
+		if (frag_off == frag_hdr_sz + ic->i_frag_sz) {
 			frag = list_entry(frag->f_item.next,
 					  struct rds_page_frag, f_item);
-			frag_off = 0;
+			frag_hdr_sz = frag->f_sg_composite_size ? sizeof(struct rds_header) : 0;
+			frag_off = frag_hdr_sz;
 			sg = frag->f_sg;
 		}
 
@@ -1126,7 +1365,8 @@ static void rds_ib_cong_recv(struct rds_connection *conn,
 
 static void rds_ib_process_recv(struct rds_connection *conn,
 				struct rds_ib_recv_work *recv, u32 data_len,
-				struct rds_ib_ack_state *state)
+				struct rds_ib_ack_state *state,
+				struct list_head *inc_stash)
 {
 	struct rds_ib_connection *ic = conn->c_transport_data;
 	struct rds_ib_incoming *ibinc = ic->i_ibinc;
@@ -1149,7 +1389,13 @@ static void rds_ib_process_recv(struct rds_connection *conn,
 	}
 	data_len -= sizeof(struct rds_header);
 
-	ihdr = ic->i_recv_hdrs[recv - ic->i_recvs];
+	if (recv->r_frag->f_sg_composite_size)
+		/* XXX doesn't work for unmapped GFP_HIGHMEM addresses */
+		ihdr = page_to_virt(sg_page(recv->r_frag->f_sg));
+	else if (rds_ib_prq_mode(ic))
+		ihdr = ic->i_recv_hdrs[recv - ic->i_recvs];
+	else
+		ihdr = ic->rds_srq->recv_hdrs[recv - ic->rds_srq->recvs];
 
 	/* Validate the checksum. */
 	if (!rds_message_verify_checksum(ihdr)) {
@@ -1213,6 +1459,16 @@ static void rds_ib_process_recv(struct rds_connection *conn,
 		recv->r_ibinc = NULL;
 		ic->i_ibinc = ibinc;
 
+		if (ibinc->ii_inc.i_conn != conn) {
+			if (ibinc->ii_inc.i_conn)
+				rds_conn_put(ibinc->ii_inc.i_conn);
+			rds_conn_get(conn);
+			ibinc->ii_inc.i_conn = conn;
+		}
+
+		memcpy(&ibinc->ii_inc.i_saddr, &conn->c_faddr,
+		       sizeof(ibinc->ii_inc.i_saddr));
+
 		hdr = &ibinc->ii_inc.i_hdr;
 		ibinc->ii_inc.i_rx_lat_trace[RDS_MSG_RX_HDR] =
 				local_clock();
@@ -1248,6 +1504,20 @@ static void rds_ib_process_recv(struct rds_connection *conn,
 		ic->i_recv_data_rem = 0;
 		ic->i_ibinc = NULL;
 
+		list_add_tail(&ibinc->ii_stashed, inc_stash);
+	}
+}
+
+void rds_ib_process_recv_stash(struct rds_connection *conn,
+			       struct rds_ib_ack_state *state,
+			       struct list_head *inc_stash)
+{
+	struct rds_ib_incoming *ibinc, *tmp;
+	struct rds_header *hdr;
+
+	list_for_each_entry_safe(ibinc, tmp, inc_stash, ii_stashed) {
+		hdr = &ibinc->ii_inc.i_hdr;
+
 		if (ibinc->ii_inc.i_hdr.h_flags == RDS_FLAG_CONG_BITMAP) {
 			rds_ib_cong_recv(conn, ibinc);
 		} else {
@@ -1269,117 +1539,16 @@ static void rds_ib_process_recv(struct rds_connection *conn,
 	}
 }
 
-void rds_ib_srq_process_recv(struct rds_connection *conn,
-				struct rds_ib_recv_work *recv, u32 data_len,
-				struct rds_ib_ack_state *state)
-{
-	struct rds_ib_connection *ic = conn->c_transport_data;
-	struct rds_ib_incoming *ibinc = ic->i_ibinc;
-	struct rds_header *ihdr, *hdr;
-
-	if (data_len < sizeof(struct rds_header)) {
-		trace_rds_drop_ingress(NULL, NULL, conn, NULL,
-				       &conn->c_faddr, &conn->c_laddr,
-				       "no RDS header");
-		printk(KERN_WARNING "RDS: from %pI6c didn't inclue a "
-			"header, disconnecting and "
-			"reconnecting\n",
-			&conn->c_faddr);
-		rds_ib_frag_free(ic, recv->r_frag);
-		recv->r_frag = NULL;
-		return;
-	}
-	data_len -= sizeof(struct rds_header);
-
-	ihdr = &ic->rds_ibdev->srq->s_recv_hdrs[recv->r_wr.wr_id];
-
-	/* Validate the checksum. */
-	if (!rds_message_verify_checksum(ihdr)) {
-		trace_rds_drop_ingress(&ibinc->ii_inc, NULL, conn, NULL,
-				       &conn->c_faddr, &conn->c_laddr,
-				       "corrupted header");
-		printk(KERN_WARNING "RDS: from %pI6c has corrupted header - "
-			"forcing a reconnect\n",
-			&conn->c_faddr);
-		rds_stats_inc(conn->c_stats, s_recv_drop_bad_checksum);
-		rds_ib_frag_free(ic, recv->r_frag);
-		recv->r_frag = NULL;
-		return;
-	}
-
-	/* Process the ACK sequence which comes with every packet */
-	state->ack_recv = be64_to_cpu(ihdr->h_ack);
-	state->ack_recv = be64_to_cpu(ihdr->h_ack);
-	state->ack_recv_valid = 1;
-
-	if (ihdr->h_sport == 0 && ihdr->h_dport == 0 && data_len == 0) {
-		rds_ib_stats_inc(s_ib_ack_received);
-		rds_ib_frag_free(ic, recv->r_frag);
-		recv->r_frag = NULL;
-		return;
-	}
-
-	if (!ibinc) {
-		ibinc = recv->r_ibinc;
-		rds_inc_init(&ibinc->ii_inc, ic->conn, &ic->conn->c_faddr);
-		recv->r_ibinc = NULL;
-		ic->i_ibinc = ibinc;
-		hdr = &ibinc->ii_inc.i_hdr;
-		memcpy(hdr, ihdr, sizeof(*hdr));
-		ic->i_recv_data_rem = be32_to_cpu(hdr->h_len);
-	} else {
-		hdr = &ibinc->ii_inc.i_hdr;
-		if (hdr->h_sequence != ihdr->h_sequence
-			|| hdr->h_len != ihdr->h_len
-			|| hdr->h_sport != ihdr->h_sport
-			|| hdr->h_dport != ihdr->h_dport) {
-				trace_rds_drop_ingress(&ibinc->ii_inc, NULL,
-						       conn, NULL,
-						       &conn->c_faddr,
-						       &conn->c_laddr,
-						       "fragment header mismatch");
-				printk(KERN_WARNING "RDS: fragment header mismatch; "
-					"forcing reconnect\n");
-				rds_ib_frag_free(ic, recv->r_frag);
-				recv->r_frag = NULL;
-				return;
-		}
-	}
-
-	list_add_tail(&recv->r_frag->f_item, &ibinc->ii_frags);
-
-	recv->r_frag = NULL;
-
-	if (ic->i_recv_data_rem > ic->i_frag_sz)
-		ic->i_recv_data_rem -= ic->i_frag_sz;
-	else {
-		ic->i_recv_data_rem = 0;
-		ic->i_ibinc = NULL;
-
-		if (ibinc->ii_inc.i_hdr.h_flags == RDS_FLAG_CONG_BITMAP)
-			rds_ib_cong_recv(conn, ibinc);
-		else {
-			rds_recv_incoming(conn, &conn->c_faddr, &conn->c_laddr,
-					  &ibinc->ii_inc, GFP_ATOMIC);
-
-			state->ack_next = be64_to_cpu(hdr->h_sequence);
-			state->ack_next_valid = 1;
-		}
-		if (hdr->h_flags & RDS_FLAG_ACK_REQUIRED) {
-			rds_stats_inc(conn->c_stats, s_recv_ack_required);
-			state->ack_required = 1;
-		}
-		rds_inc_put(&ibinc->ii_inc);
-	}
-}
-
 void rds_ib_recv_cqe_handler(struct rds_ib_connection *ic,
 			     struct ib_wc *wc,
-			     struct rds_ib_ack_state *state)
+			     struct rds_ib_ack_state *state,
+			     struct list_head *inc_stash)
 {
 	struct rds_connection *conn = ic->conn;
-	struct rds_ib_recv_work *recv;
 	struct rds_ib_device *rds_ibdev = ic->rds_ibdev;
+	struct rds_ib_srq *rds_srq = ic->rds_srq;
+	struct rds_ib_recv_work *recv;
+	int err;
 
 	rdsdebug("wc wr_id 0x%llx status %u (%s) byte_len %u imm_data %u\n",
 		 (unsigned long long)wc->wr_id, wc->status,
@@ -1388,20 +1557,29 @@ void rds_ib_recv_cqe_handler(struct rds_ib_connection *ic,
 
 	rds_ib_stats_inc(s_ib_rx_cq_event);
 
-	rds_ib_stats_sub(s_ib_frag_pages_in_ib_recv_queue, ic->i_frag_pages);
-	if (rds_ib_srq_enabled) {
-		recv = &rds_ibdev->srq->s_recvs[wc->wr_id];
-		atomic_dec(&rds_ibdev->srq->s_num_posted);
-	} else
-		recv = &ic->i_recvs[rds_ib_ring_oldest(&ic->i_recv_ring)];
+	if (rds_srq) {
+		if (wc->wr_id >= rds_srq->max_wr) {
+			pr_err("RDS/IB: invalid wr_id=%llu >= %u\n",
+			       wc->wr_id, rds_srq->max_wr);
+			return;
+		}
 
-	ib_dma_unmap_sg(ic->i_cm_id->device, recv->r_frag->f_sg, ic->i_frag_pages, DMA_FROM_DEVICE);
+		recv = rds_srq->recvs + wc->wr_id;
+		ib_dma_unmap_sg(ic->i_cm_id->device,
+				recv->r_frag->f_sg,
+				recv->r_frag->f_sg_composite_size ? 1 :
+				DIV_ROUND_UP(RDS_MAX_FRAG_SIZE, PAGE_SIZE),
+				DMA_FROM_DEVICE);
+	} else {
+		recv = &ic->i_recvs[rds_ib_ring_oldest(&ic->i_recv_ring)];
+		ib_dma_unmap_sg(ic->i_cm_id->device, recv->r_frag->f_sg,
+				recv->r_frag->f_sg_composite_size ? 1 : ic->i_frag_pages,
+				DMA_FROM_DEVICE);
+		rds_ib_stats_sub(s_ib_frag_pages_in_ib_recv_queue, ic->i_frag_pages);
+	}
 
 	if (wc->status == IB_WC_SUCCESS) {
-		if (rds_ib_srq_enabled)
-			rds_ib_srq_process_recv(conn, recv, wc->byte_len, state);
-		else
-			rds_ib_process_recv(conn, recv, wc->byte_len, state);
+		rds_ib_process_recv(conn, recv, wc->byte_len, state, inc_stash);
 	} else {
 		trace_rds_drop_ingress(NULL, NULL, conn, NULL,
 				       &conn->c_faddr, &conn->c_laddr,
@@ -1431,138 +1609,32 @@ void rds_ib_recv_cqe_handler(struct rds_ib_connection *ic,
 		recv->r_frag = NULL;
 	}
 
-	if (!rds_ib_srq_enabled) {
+	if (!rds_srq)
 		rds_ib_ring_free(&ic->i_recv_ring, 1);
 
-		if (rds_ib_ring_empty(&ic->i_recv_ring)) {
-			if (waitqueue_active(&rds_ib_ring_empty_wait))
-				wake_up(&rds_ib_ring_empty_wait);
-			if (test_bit(RDS_SHUTDOWN_WAITING, &conn->c_flags))
-				mod_delayed_work(conn->c_wq, &conn->c_down_wait_w, 0);
-		}
+	if (rds_ib_ring_empty(&ic->i_recv_ring)) {
+		if (waitqueue_active(&rds_ib_ring_empty_wait))
+			wake_up(&rds_ib_ring_empty_wait);
+		if (test_bit(RDS_SHUTDOWN_WAITING, &conn->c_flags))
+			mod_delayed_work(conn->c_wq, &conn->c_down_wait_w, 0);
+	}
 
+	if (rds_srq) {
+		err = rds_ib_recv_refill_one(rds_ibdev, rds_srq, NULL,
+					     rds_srq->recvs + wc->wr_id,
+					     GFP_NOWAIT);
+		if (!err)
+			err = ib_post_srq_recv(rds_srq->srq,
+					       &rds_srq->recvs[wc->wr_id].r_wr,
+					       NULL);
+		if (err) {
+			rds_ib_stats_inc(s_ib_srq_refill_cq_failures);
+			set_bit(wc->wr_id, rds_srq->recvs_drained_bitmap);
+			queue_delayed_work(rds_aux_wq, &rds_srq->refill_work, 0);
+		}
+	} else
 		RDS_IB_RECV_REFILL(conn, 0, GFP_NOWAIT, s_ib_rx_refill_from_cq);
-	} else {
-		recv->r_ic = ic;
-		recv->r_posted = 0;
-	}
 }
-
-void rds_ib_srq_refill(struct work_struct *work)
-{
-	struct rds_ib_srq *srq = container_of(work, struct rds_ib_srq, s_refill_w.work);
-	struct rds_ib_recv_work *prv = NULL, *cur = NULL, *tmp;
-	const struct ib_recv_wr *bad_wr;
-	int i, refills = 0, total_refills = 0;
-
-	if (!test_bit(0, &srq->s_refill_gate))
-		return;
-
-	rds_ib_stats_inc(s_ib_srq_refills);
-
-	for (i = 0; i < srq->s_n_wr; i++) {
-		tmp = &srq->s_recvs[i];
-		if (tmp->r_posted)
-			continue;
-
-		if (rds_ib_srq_refill_one(srq, tmp->r_ic, tmp)) {
-			printk(KERN_ERR "rds_ib_srq_refill_one failed\n");
-			break;
-		}
-		cur = tmp;
-
-		if (!prv) {
-			prv = cur;
-			prv->r_wr.next = NULL;
-		} else {
-			cur->r_wr.next = &prv->r_wr;
-			prv = cur;
-		}
-		cur->r_posted = 1;
-
-		total_refills++;
-		if (++refills == RDS_IB_SRQ_POST_BATCH_COUNT) {
-			if (ib_post_srq_recv(srq->s_srq, &cur->r_wr, &bad_wr)) {
-				struct ib_recv_wr *wr;
-				struct rds_ib_recv_work *recv;
-
-				for (wr = &cur->r_wr; wr; wr = wr->next) {
-					recv = container_of(wr, struct rds_ib_recv_work, r_wr);
-					rds_ib_srq_clear_one(srq, recv);
-				}
-				printk(KERN_ERR "ib_post_srq_recv failed\n");
-				goto out;
-			}
-			atomic_add(refills, &srq->s_num_posted);
-			prv = NULL;
-			refills = 0;
-			cur = NULL;
-		}
-	}
-	if (cur) {
-		if (ib_post_srq_recv(srq->s_srq, &cur->r_wr, &bad_wr)) {
-			struct ib_recv_wr *wr;
-			struct rds_ib_recv_work *recv;
-
-			for (wr = &cur->r_wr; wr; wr = wr->next) {
-				recv = container_of(wr, struct rds_ib_recv_work, r_wr);
-				rds_ib_srq_clear_one(srq, recv);
-			}
-			printk(KERN_ERR "ib_post_srq_recv failed\n");
-			goto out;
-		}
-		atomic_add(refills, &srq->s_num_posted);
-	}
-
-	if (!total_refills)
-		rds_ib_stats_inc(s_ib_srq_empty_refills);
-out:
-	clear_bit(0, &srq->s_refill_gate);
-}
-
-int rds_ib_srq_prefill_ring(struct rds_ib_device *rds_ibdev)
-{
-	struct rds_ib_recv_work *recv;
-	const struct ib_recv_wr *bad_wr;
-	u32 i;
-	int ret;
-
-	for (i = 0, recv = rds_ibdev->srq->s_recvs;
-		i < rds_ibdev->srq->s_n_wr; i++, recv++) {
-		recv->r_wr.next = NULL;
-		recv->r_wr.wr_id = i;
-		recv->r_wr.sg_list = recv->r_sge;
-		/* always posted with max supported SGE and one rds header */
-		recv->r_wr.num_sge = NUM_RDS_RECV_SG + 1;
-		recv->r_ibinc = NULL;
-		recv->r_frag = NULL;
-		recv->r_ic = NULL;
-
-		if (rds_ib_srq_prefill_one(rds_ibdev, recv, 1))
-			return 1;
-
-		ret = ib_post_srq_recv(rds_ibdev->srq->s_srq,
-				&recv->r_wr, &bad_wr);
-		if (ret) {
-			printk(KERN_WARNING "RDS: ib_post_srq_recv failed %d\n", ret);
-			return 1;
-		}
-		atomic_inc(&rds_ibdev->srq->s_num_posted);
-		recv->r_posted = 1;
-	}
-	return 0;
-}
-
-static void rds_ib_srq_clear_ring(struct rds_ib_device *rds_ibdev)
-{
-	u32 i;
-	struct rds_ib_recv_work *recv;
-
-	for (i = 0, recv = rds_ibdev->srq->s_recvs;
-		i < rds_ibdev->srq->s_n_wr; i++, recv++)
-			rds_ib_srq_clear_one(rds_ibdev->srq, recv);
-}
-
 
 int rds_ib_recv_path(struct rds_conn_path *cp)
 {
@@ -1571,32 +1643,13 @@ int rds_ib_recv_path(struct rds_conn_path *cp)
 	int ret = 0;
 
 	rdsdebug("conn %p\n", conn);
-	if (!rds_ib_srq_enabled && rds_conn_up(conn)) {
+	if (rds_conn_up(conn)) {
 		rds_ib_attempt_ack(ic);
-		RDS_IB_RECV_REFILL(conn, 0, GFP_KERNEL, s_ib_rx_refill_from_thread);
+		if (rds_ib_prq_mode(ic))
+			RDS_IB_RECV_REFILL(conn, 0, GFP_KERNEL, s_ib_rx_refill_from_thread);
 	}
 
 	return ret;
-}
-
-bool rds_ib_recv_need_bufs(struct rds_conn_path *cp)
-{
-	struct rds_connection *conn = cp->cp_conn;
-	struct rds_ib_connection *ic = conn->c_transport_data;
-
-	switch (rds_ib_sysctl_refill_from_send) {
-	case RDS_IB_TX_REFILL_NEVER:
-		return false;
-	case RDS_IB_TX_REFILL_LOW:
-		return rds_ib_ring_low(&ic->i_recv_ring);
-	case RDS_IB_TX_REFILL_MID:
-		return rds_ib_ring_mid(&ic->i_recv_ring);
-	case RDS_IB_TX_REFILL_ALWAYS:
-		return true;
-	}
-
-	/* Not reached */
-	return true;
 }
 
 int rds_ib_recv_init(void)
@@ -1636,157 +1689,4 @@ void rds_ib_recv_exit(void)
 {
 	kmem_cache_destroy(rds_ib_incoming_slab);
 	kmem_cache_destroy(rds_ib_frag_slab);
-}
-
-void rds_ib_srq_rearm(struct work_struct *work)
-{
-	struct rds_ib_srq *srq = container_of(work, struct rds_ib_srq, s_rearm_w.work);
-	struct ib_srq_attr srq_attr;
-
-	srq_attr.srq_limit = rds_ib_srq_lwm_refill;
-	if (ib_modify_srq(srq->s_srq, &srq_attr, IB_SRQ_LIMIT)) {
-		printk(KERN_ERR "RDS: ib_modify_srq failed\n");
-		return;
-	}
-}
-
-static void rds_ib_srq_event(struct ib_event *event,
-				void *ctx)
-{
-	struct rds_ib_device *rds_ibdev = ctx;
-
-	switch (event->event) {
-	case IB_EVENT_SRQ_ERR:
-		printk(KERN_ERR "RDS: event IB_EVENT_SRQ_ERR unhandled\n");
-		break;
-	case IB_EVENT_SRQ_LIMIT_REACHED:
-		rds_ib_stats_inc(s_ib_srq_lows);
-		rds_queue_delayed_work(NULL, rds_ibdev->rid_dev_wq,
-				       &rds_ibdev->srq->s_rearm_w, HZ,
-				       "srq rearm");
-
-
-
-		if (!test_and_set_bit(0, &rds_ibdev->srq->s_refill_gate))
-			rds_queue_delayed_work(NULL, rds_ibdev->rid_dev_wq,
-					       &rds_ibdev->srq->s_refill_w, 0,
-					       "srq refill");
-		break;
-	default:
-		break;
-	}
-}
-
-/* Setup SRQ for a device */
-int rds_ib_srq_init(struct rds_ib_device *rds_ibdev)
-{
-	struct ib_srq_init_attr srq_init_attr = {
-		rds_ib_srq_event,
-		(void *)rds_ibdev,
-		.attr = {
-			.max_wr = rds_ib_srq_max_wr - 1,
-			.max_sge = rds_ibdev->max_sge
-		}
-	};
-
-	/* This is called in two paths
-	 * 1) during insmod of rds_rdma module
-	 * 2) rds_rdma module is ready, a new ib_device added to kernel
-	 */
-	if (!rds_ib_srq_enabled)
-		return 0;
-
-	pr_warn("RDS/IB: SRQ support is experimental\n");
-
-	rds_ibdev->srq = kzalloc(sizeof(*rds_ibdev->srq), GFP_KERNEL);
-	if (!rds_ibdev->srq) {
-		pr_warn("RDS: allocating srq failed\n");
-		return 1;
-	}
-
-	INIT_DELAYED_WORK(&rds_ibdev->srq->s_refill_w, rds_ib_srq_refill);
-	INIT_DELAYED_WORK(&rds_ibdev->srq->s_rearm_w, rds_ib_srq_rearm);
-
-	rds_ibdev->srq->rds_ibdev = rds_ibdev;
-
-	rds_ibdev->srq->s_n_wr =  rds_ib_srq_max_wr - 1;
-	rds_ibdev->srq->s_srq = ib_create_srq(rds_ibdev->pd, &srq_init_attr);
-
-	if (IS_ERR(rds_ibdev->srq->s_srq)) {
-		printk(KERN_WARNING "RDS: ib_create_srq failed %ld\n",
-		       PTR_ERR(rds_ibdev->srq->s_srq));
-		rds_ibdev->srq->s_srq = NULL;
-		return 1;
-	}
-
-	rds_ibdev->srq->s_recv_hdrs = kzalloc_node(
-				rds_ibdev->srq->s_n_wr *
-				sizeof(struct rds_header),
-				GFP_KERNEL, ibdev_to_node(rds_ibdev->dev));
-	if (!rds_ibdev->srq->s_recv_hdrs) {
-		printk(KERN_WARNING "RDS: kzalloc_node failed\n");
-		return 1;
-	}
-
-	rds_ibdev->srq->s_recv_hdrs_dma = ib_dma_map_single(rds_ibdev->dev,
-				rds_ibdev->srq->s_recv_hdrs,
-				rds_ibdev->srq->s_n_wr *
-				sizeof(struct rds_header),
-				DMA_BIDIRECTIONAL);
-	if (ib_dma_mapping_error(rds_ibdev->dev, rds_ibdev->srq->s_recv_hdrs_dma)) {
-		kfree(rds_ibdev->srq->s_recv_hdrs);
-		rds_ibdev->srq->s_recv_hdrs = NULL;
-		printk(KERN_WARNING "RDS: ib_dma_map_single failed\n");
-		return 1;
-	}
-
-	rds_ibdev->srq->s_recvs = vmalloc(rds_ibdev->srq->s_n_wr *
-				sizeof(struct rds_ib_recv_work));
-
-	if (!rds_ibdev->srq->s_recvs) {
-		printk(KERN_WARNING "RDS: vmalloc failed\n");
-		return 1;
-	}
-
-	memset(rds_ibdev->srq->s_recvs, 0, rds_ibdev->srq->s_n_wr *
-				sizeof(struct rds_ib_recv_work));
-
-	atomic_set(&rds_ibdev->srq->s_num_posted, 0);
-	clear_bit(0, &rds_ibdev->srq->s_refill_gate);
-
-	if (rds_ib_srq_prefill_ring(rds_ibdev))
-		return 1;
-
-	rds_queue_delayed_work(NULL, rds_ibdev->rid_dev_wq,
-			       &rds_ibdev->srq->s_rearm_w, 0,
-			       "srq rearm");
-
-	return 0;
-}
-
-void rds_ib_srq_exit(struct rds_ib_device *rds_ibdev)
-{
-	cancel_delayed_work_sync(&rds_ibdev->srq->s_rearm_w);
-	cancel_delayed_work_sync(&rds_ibdev->srq->s_refill_w);
-
-	if (rds_ibdev->srq->s_srq) {
-		ib_destroy_srq(rds_ibdev->srq->s_srq);
-		rds_ibdev->srq->s_srq = NULL;
-	}
-
-	if (rds_ibdev->srq->s_recv_hdrs) {
-		ib_dma_unmap_single(rds_ibdev->dev,
-				    rds_ibdev->srq->s_recv_hdrs_dma,
-				    rds_ibdev->srq->s_n_wr *
-				    sizeof(struct rds_header),
-				    DMA_BIDIRECTIONAL);
-		kfree(rds_ibdev->srq->s_recv_hdrs);
-		rds_ibdev->srq->s_recv_hdrs = NULL;
-	}
-
-	if (rds_ibdev->srq->s_recvs) {
-		rds_ib_srq_clear_ring(rds_ibdev);
-		vfree(rds_ibdev->srq->s_recvs);
-		rds_ibdev->srq->s_recvs = NULL;
-	}
 }
